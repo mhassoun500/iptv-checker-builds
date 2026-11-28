@@ -32,7 +32,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "7.7.1"
+VERSION = "7.7.2"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -1589,17 +1589,61 @@ def _probe_sample(url, op, timeout, read_secs=4.0, max_bytes=700_000):
             pass
 
 
+def _probe_hls(url, op, timeout, depth=0):
+    """قناة بصيغة m3u8: نقرأ القائمة ثم أول مقطع فيها ونتأكد أنه بث فعلي."""
+    res = {'ok': False, 'ttfb': None, 'kbps': None, 'why': ''}
+    t0 = time.time()
+    try:
+        resp = op.open(urllib.request.Request(url, headers={'User-Agent': _cur_ua() or UA, 'Accept': '*/*', 'Connection': 'close'}), timeout=timeout)
+        final = resp.geturl() or url
+        txt = resp.read(400_000).decode('utf-8', 'replace')
+        resp.close()
+    except urllib.error.HTTPError as e:
+        res['why'] = _http_reason(e.code)
+        return res
+    except Exception as e:
+        res['why'] = _net_reason(e)
+        return res
+    res['ttfb'] = int((time.time() - t0) * 1000)
+    if not txt.lstrip().startswith('#EXTM3U'):
+        res['why'] = 'رد m3u8 غير صالح'
+        return res
+    uris = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.startswith('#')]
+    if not uris:
+        res['why'] = 'قائمة m3u8 فارغة'
+        return res
+    nxt = urllib.parse.urljoin(final, uris[0] if '#EXT-X-STREAM-INF' not in txt else uris[0])
+    if '#EXT-X-STREAM-INF' in txt and depth < 2:                  # قائمة جودات — ننزل لأول جودة
+        r2 = _probe_hls(nxt, op, timeout, depth + 1)
+        if r2['ttfb'] is None:
+            r2['ttfb'] = res['ttfb']
+        return r2
+    seg = _probe_sample(nxt, op, timeout, read_secs=3.0, max_bytes=600_000)
+    if not seg['ok'] and seg['kbps'] and seg['kbps'] > 0 and seg['why'].startswith('محتوى غير معروف'):
+        seg['ok'] = True                                          # مقطع fMP4/AAC — بيانات تصل فعلاً
+    seg['ttfb'] = res['ttfb']
+    return seg
+
+
+_BLOCK_WHY = ('401', '403', '429', '458', '509', 'اتصالات', 'مرفوض', 'محظور', 'حد ')
+
+
 def deep_check(host, user, pw, timeout=DEFAULT_TIMEOUT, proxy='', samples=3):
     """يجرّب بث 2-3 قنوات عشوائية فعلياً ويقيس جودة البث (قناة واحدة في كل مرة لاحترام حد الاتصالات)."""
     base = host.rstrip('/')
     op = _opener_for(proxy)
     qs = urllib.parse.urlencode({'username': user, 'password': pw})
     out = {'quality': 'none', 'ok': 0, 'total': 0, 'ttfb_ms': None, 'kbps': None, 'samples': [], 'message': ''}
+    fmts = ['ts', 'm3u8']
+    samples = max(samples, 5)          # قنوات أكثر — بعض القنوات متوقفة دائماً
     with _deep_lock(base.lower() + '|' + user):
         try:
             _, d, _ = _get(f"{base}/player_api.php?{qs}", timeout, opener=op)
             j = json.loads(d.decode('utf-8', 'replace'))
             ui = (j.get('user_info') or {}) if isinstance(j, dict) else {}
+            fm = [str(x).lower() for x in (ui.get('allowed_output_formats') or []) if x]
+            if fm:
+                fmts = [f for f in ('ts', 'm3u8') if f in fm] or ['ts', 'm3u8']
             ac, mc = _int(ui.get('active_cons')), _int(ui.get('max_connections'))
             if mc and ac is not None and ac >= mc:
                 out['quality'] = 'unknown'
@@ -1612,7 +1656,7 @@ def deep_check(host, user, pw, timeout=DEFAULT_TIMEOUT, proxy='', samples=3):
             cats = _xt(base, qs, 'get_live_categories', timeout, 5_000_000, op)
             ids = [str(c.get('category_id')) for c in cats if isinstance(c, dict) and c.get('category_id') is not None]
             random.shuffle(ids)
-            for cid in ids[:6]:
+            for cid in ids[:10]:
                 if len(picks) >= samples:
                     break
                 try:
@@ -1636,12 +1680,22 @@ def deep_check(host, user, pw, timeout=DEFAULT_TIMEOUT, proxy='', samples=3):
         if not picks:
             out['message'] = 'لا توجد قنوات مباشرة على هذا الحساب'
             return out
+        good = 0
         for c in picks[:samples]:
-            ext = 'ts'
-            url = _direct_url(base, user, pw, c['stream_id'], ext, 'live')
-            r = _probe_sample(url, op, min(timeout, 15))
+            r = None
+            for ext in fmts:                       # ts ثم m3u8 — كما يفعل المشغل
+                url = _direct_url(base, user, pw, c['stream_id'], ext, 'live')
+                r = _probe_hls(url, op, min(timeout, 15)) if ext == 'm3u8' else _probe_sample(url, op, min(timeout, 15))
+                r['fmt'] = ext
+                if r['ok']:
+                    break
+                time.sleep(0.4)
             r['name'] = str(c.get('name') or c['stream_id'])[:60]
             out['samples'].append(r)
+            if r['ok']:
+                good += 1
+                if good >= 2:
+                    break
             time.sleep(0.4)
     tot = len(out['samples'])
     oks = [x for x in out['samples'] if x['ok']]
@@ -1659,7 +1713,14 @@ def deep_check(host, user, pw, timeout=DEFAULT_TIMEOUT, proxy='', samples=3):
             out['quality'] = 'weak'
         out['message'] = f"{len(oks)} من {tot} قنوات تبث فعلاً"
     else:
-        out['message'] = (out['samples'][0]['why'] if out['samples'] else '') or 'لا توجد قناة تبث'
+        whys = [x.get('why') or '' for x in out['samples']]
+        if whys and all(any(k in w for k in _BLOCK_WHY) for w in whys):
+            out['quality'] = 'unknown'
+            out['message'] = 'السيرفر رفض فحص البث مؤقتاً (' + whys[0] + ') — جرّب التشغيل مباشرة'
+        else:
+            out['message'] = (whys[0] if whys else '') or 'لا توجد قناة تبث'
+            if len(set(whys)) > 1:
+                out['message'] = f'لم تبث أي من {tot} قنوات مجرّبة — ' + whys[0]
     return out
 
 
@@ -2656,7 +2717,7 @@ body.nfs #pvVideo{width:100vw;height:100vh;max-height:100vh;border-radius:0}
 .chg{display:inline-block;font-size:11px;border-radius:6px;padding:0 5px;margin-top:3px}
 .chg.bad{background:#4c1414;color:#fca5a5}.chg.ok{background:#123d24;color:#86efac}.chg.info{background:#16325c;color:#93c5fd}
 .q-excellent{background:#123d24;color:#86efac}.q-good{background:#233d17;color:#bef264}.q-weak{background:#4a3208;color:#fcd34d}
-.q-none{background:#4c1414;color:#fca5a5}.q-unknown{background:#26313d;color:var(--mute)}
+.q-none{background:#4c1414;color:#fca5a5}.q-unk{background:#334155;color:#cbd5e1}.q-unknown{background:#26313d;color:var(--mute)}
 .score{font-weight:700}
 .ordin{width:38px;padding:2px 3px;text-align:center;font-size:12px;margin-inline-start:3px;background:#0a0e12;border:1px solid var(--line);border-radius:5px;color:var(--text)}
 .ordin:focus{border-color:var(--acc);outline:none}
@@ -3089,7 +3150,7 @@ function scoreOf(r){
   if(q==='excellent') s += 15; else if(q==='good') s += 8; else if(q==='none') s -= 30;
   return Math.max(0, Math.min(100, s));
 }
-const QL = {excellent:['ممتازة','q-excellent'], good:['جيدة','q-good'], weak:['ضعيفة','q-weak'], none:['لا بث','q-none']};
+const QL = {excellent:['ممتازة','q-excellent'], good:['جيدة','q-good'], weak:['ضعيفة','q-weak'], none:['لا بث','q-none'], unknown:['غير محدد','q-unk']};
 function changeBadge(r){
   const p = r.prev; if(!p) return '';
   const was = grp(p.s), now = grp(r.state), out = [];
