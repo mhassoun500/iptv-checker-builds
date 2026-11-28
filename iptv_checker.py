@@ -32,7 +32,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "7.7"
+VERSION = "7.7.1"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -3295,6 +3295,7 @@ function render(){
   computeDup();
   renderHead();
   const list = visible();
+  { const vs = new Set(list); rows.forEach(r => { if(r.sel && !vs.has(r)) r.sel = false; }); }   // التحديد يقتصر على ما يظهر في الفلتر الحالي
   if(filter === 'dups'){                                   // عناوين المجموعات مع أزرار الاختيار السريع
     const n = shownCols().length; let last = null, html = '';
     list.forEach((r,i) => {
