@@ -17,8 +17,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Unit tests (extract)
-        run: python -m unittest -v tests.test_extract
+      - name: Unit tests
+        run: python -m unittest -v tests.test_extract tests.test_backend
 
   build:
     needs: test
@@ -39,7 +39,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install PyInstaller
-        run: python -m pip install --upgrade pip pyinstaller
+        run: python -m pip install --upgrade pip pyinstaller certifi
 
       # ============================================================
       # Windows: portable .exe  +  Setup.exe installer (Inno Setup)
@@ -199,6 +199,20 @@ jobs:
         run: |
           mkdir out
           cp "dist/Mo_IPTV_Checker" "out/Mo_IPTV_Checker-linux"
+
+      # النسخة المبنية يجب أن تتحقق من شهادات المواقع، وإلا يتوقف التحديث الذاتي
+      - name: Self test (Windows)
+        if: matrix.label == 'windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist/Mo IPTV Checker.exe" -ArgumentList '--selftest' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "selftest failed: $($p.ExitCode)" }
+      - name: Self test (macOS)
+        if: matrix.label == 'macos'
+        run: '"dist/Mo IPTV Checker.app/Contents/MacOS/Mo IPTV Checker" --selftest'
+      - name: Self test (Linux)
+        if: matrix.label == 'linux'
+        run: ./dist/Mo_IPTV_Checker --selftest
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

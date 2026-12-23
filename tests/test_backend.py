@@ -276,6 +276,85 @@ class TestUpdate(Base):
         self.assertEqual(ic._sha256(p), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
 
 
+class TestSecureUpdate(unittest.TestCase):
+    """التحديث والمكتبات: لا يُقبل موقع بشهادة غير موثوقة، ولا رابط غير آمن، ولا مكتبة معدّلة."""
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which('openssl'):
+            raise unittest.SkipTest('openssl missing')
+        import ssl
+        import subprocess
+        d = tempfile.mkdtemp()
+        cls.crt, key = os.path.join(d, 'c.pem'), os.path.join(d, 'k.pem')
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cls.crt, '-days', '2',
+                        '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'], check=True, capture_output=True)
+
+        class H(ic.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == '/down':
+                    self.send_response(302)
+                    self.send_header('Location', 'http://127.0.0.1:1/x')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Length', '4')
+                self.end_headers()
+                self.wfile.write(b'FAKE')
+        cls.srv = ic.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        c.load_cert_chain(cls.crt, key)
+        cls.srv.socket = c.wrap_socket(cls.srv.socket, server_side=True)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.url = f'https://127.0.0.1:{cls.srv.server_address[1]}'
+        cls.dest = os.path.join(d, 'out')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def test_untrusted_site_refused(self):
+        with self.assertRaises(Exception) as cm:
+            ic._download(self.url + '/x.exe', self.dest)
+        self.assertTrue(ic._is_cert_error(cm.exception))
+        with self.assertRaises(Exception):
+            ic._fetch_text(self.url + '/SHA256SUMS.txt', ic._secure_opener(), 5)
+
+    def test_trusted_site_accepted_and_no_downgrade(self):
+        old = os.environ.get('SSL_CERT_FILE')
+        os.environ['SSL_CERT_FILE'] = self.crt
+        try:
+            ic._download(self.url + '/x.exe', self.dest)
+            with open(self.dest, 'rb') as f:
+                self.assertEqual(f.read(), b'FAKE')
+            with self.assertRaises(Exception):
+                ic._download(self.url + '/down', self.dest)
+        finally:
+            os.environ.pop('SSL_CERT_FILE') if old is None else os.environ.__setitem__('SSL_CERT_FILE', old)
+
+    def test_plain_http_refused(self):
+        with self.assertRaises(RuntimeError):
+            ic._download('http://127.0.0.1:1/x.exe', self.dest)
+
+    def test_tampered_cached_lib_not_served(self):
+        os.makedirs(ic._LIB_DIR, exist_ok=True)
+        path = os.path.join(ic._LIB_DIR, 'hls.js')
+        old, ic._LIBS['hls.js'] = ic._LIBS['hls.js'], self.url + '/hls.js'
+        try:
+            with open(path, 'wb') as f:
+                f.write(b'x' * 20000)
+            self.assertIsNone(ic.get_lib('hls.js'))
+        finally:
+            ic._LIBS['hls.js'] = old
+            os.remove(path)
+
+    def test_iptv_servers_still_accept_self_signed(self):
+        self.assertEqual(ic._fetch_text(self.url + '/p', ic._build_opener(''), 5), 'FAKE')
+
+
 class TestV66(Base):
     def test_search_vod_series(self):
         r = self.post('/api/chsearch', dict(host=self.murl, username='u1', password='p1', terms='movie, show',

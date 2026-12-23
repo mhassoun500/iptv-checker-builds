@@ -32,7 +32,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "7.7.2"
+VERSION = "7.8"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -95,6 +95,48 @@ def _build_opener(proxy_url=''):
     else:
         handlers.append(urllib.request.ProxyHandler({}))   # تجاهل بروكسي النظام
     return urllib.request.build_opener(*handlers)
+
+
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith('https://'):
+            raise urllib.error.URLError('تحويل إلى رابط غير آمن')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _secure_ctx():
+    """سياق يتحقق من شهادة الموقع — للتحديث وتنزيل المكتبات فقط.
+    (سيرفرات IPTV تستخدم شهادات ذاتية غالباً، لذلك تبقى على السياق المتساهل _SSL)."""
+    ctx = ssl.create_default_context()
+    try:                                                # النسخ المبنية لا تجد شهادات النظام على ماك — certifi مضمّنة فيها
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    if sys.platform == 'darwin' and os.path.exists('/etc/ssl/cert.pem'):
+        try:
+            ctx.load_verify_locations(cafile='/etc/ssl/cert.pem')
+        except Exception:
+            pass
+    return ctx
+
+
+def _secure_opener():
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=_secure_ctx()), _HttpsOnlyRedirect(),
+                                       urllib.request.ProxyHandler({}))
+
+
+def _need_https(url):
+    if not str(url).lower().startswith('https://'):
+        raise RuntimeError('رابط التحديث غير آمن')
+    return url
+
+
+def _is_cert_error(e):
+    return isinstance(e, ssl.SSLCertVerificationError) or isinstance(getattr(e, 'reason', None), ssl.SSLCertVerificationError)
+
+
+_CERT_MSG = 'تعذّر التحقق من هوية الموقع — أُوقفت العملية حمايةً لك. جرّب شبكة أخرى أو تأكد من تاريخ الجهاز.'
 
 
 def apply_proxy(url):
@@ -2302,7 +2344,7 @@ _UPD_INFO = {}
 def update_check():
     try:
         txt = _fetch_text(f'https://api.github.com/repos/{_REPO}/releases/latest',
-                          _build_opener(''), timeout=6, limit=400_000)
+                          _secure_opener(), timeout=6, limit=400_000)
         j = json.loads(txt)
         tag = str(j.get('tag_name') or '')
         if tag and _vtuple(tag) > _vtuple(VERSION):
@@ -2312,8 +2354,9 @@ def update_check():
             kind, _ = _update_target(assets)
             return {'newer': True, 'version': tag.lstrip('v'), 'url': j.get('html_url') or '',
                     'auto': bool(kind and 'SHA256SUMS.txt' in assets), 'notes': str(j.get('body') or '')[:1500]}
-    except Exception:
-        pass
+    except Exception as e:
+        log_event('error', f'update check: {e}')
+        return {'newer': False, 'error': _CERT_MSG if _is_cert_error(e) else 'تعذّر الاتصال بصفحة التحديثات'}
     return {'newer': False}
 
 
@@ -2353,8 +2396,8 @@ def _sha256(path):
 
 
 def _download(url, dest, progress=None):
-    op = _build_opener('')
-    req = urllib.request.Request(url, headers={'User-Agent': UA})
+    op = _secure_opener()
+    req = urllib.request.Request(_need_https(url), headers={'User-Agent': UA})
     with op.open(req, timeout=60) as r, open(dest, 'wb') as f:
         total = int(r.headers.get('Content-Length') or 0)
         got = 0
@@ -2381,7 +2424,7 @@ def _update_worker():
         d = os.path.join(_DATA_DIR, 'update')
         os.makedirs(d, exist_ok=True)
         _UPD.update(stage='download', pct=0, msg='جاري تنزيل التحديث...')
-        sums = _fetch_text(assets['SHA256SUMS.txt'], _build_opener(''), timeout=20, limit=200_000)
+        sums = _fetch_text(_need_https(assets['SHA256SUMS.txt']), _secure_opener(), timeout=20, limit=200_000)
         expect = ''
         for line in sums.splitlines():
             parts = line.strip().split()
@@ -2440,7 +2483,7 @@ open "{cur}"
         threading.Timer(2.0, lambda: os._exit(0)).start()
     except Exception as e:
         log_event('error', f'update: {e}')
-        _UPD.update(stage='error', error=str(e)[:200], msg='')
+        _UPD.update(stage='error', error=_CERT_MSG if _is_cert_error(e) else str(e)[:200], msg='')
 
 
 def update_apply():
@@ -2462,6 +2505,18 @@ _LIBS = {'mpegts.js': 'https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.
          'pdf.worker.js': 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/pdf.worker.min.js'}
 
 
+# بصمة كل مكتبة — لا تُشغَّل مكتبة تختلف عن الأصل
+_LIB_SHA = {'mpegts.js': 'b83dccba1525ae65763b373a85a6513f0b533359292a90083b25b29977a75f90',
+            'hls.js': '484054e8cd03d3f6d1781fb7f402bdc318d8a4c527f933a95c624e27cc9a9470',
+            'pdf.js': '978fd1b2d134a98e98966186a97777bebf87d8e770dadab1ece3687e21a5aa6c',
+            'pdf.worker.js': '38cde5311957b86bc3669f93e7d2566de333a90055ed6635bef60d9bf00e96f2'}
+
+
+def _lib_ok(name, data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest() == _LIB_SHA[name]
+
+
 def get_lib(name):
     """يقدّم مكتبة المشغّل من مجلد البيانات، ويحمّلها مرة واحدة من الإنترنت عند الحاجة."""
     if name not in _LIBS:
@@ -2470,9 +2525,13 @@ def get_lib(name):
     try:
         if os.path.exists(path) and os.path.getsize(path) > 10_000:
             with open(path, 'rb') as f:
-                return f.read()
+                data = f.read()
+            if _lib_ok(name, data):
+                return data
         os.makedirs(_LIB_DIR, exist_ok=True)
-        _, data, _ = _get(_LIBS[name], 30, limit=5_000_000, opener=_build_opener(''))
+        _, data, _ = _get(_LIBS[name], 30, limit=5_000_000, opener=_secure_opener())
+        if not _lib_ok(name, data):
+            raise RuntimeError('بصمة المكتبة لا تطابق الأصل')
         if len(data) > 10_000:
             with open(path, 'wb') as f:
                 f.write(data)
@@ -3132,7 +3191,7 @@ const tnum = n => (n==null||n==='') ? '—' : Number(n).toLocaleString('en-US');
 function daysTxt(r){
   if(r.unlimited) return '<span style="color:var(--ok)">غير محدود ∞</span>';
   if(r.days_left == null) return '—';
-  const d = r.days_left;
+  const d = toNum(r.days_left); if(d == null) return '—';
   if(d < 0) return `<span style="color:var(--bad)">انتهى منذ ${-d} يوم</span>`;
   if(d === 0) return '<span style="color:var(--warn)">ينتهي اليوم</span>';
   return `<span style="color:${d<=7?'var(--warn)':'var(--ok)'}">${d} يوم</span>`;
@@ -3168,12 +3227,9 @@ function computeDup(){
   for(const g in groups){
     const list = groups[g];
     if(list.length < 2) continue;
-    let best=null, bestScore=-Infinity;
-    for(const r of list){
-      const s = r.unlimited ? Infinity : (r.days_left!=null ? r.days_left : -Infinity);
-      if(s > bestScore){ bestScore = s; best = r; }
-    }
-    const known = bestScore > -Infinity;
+    const best = bestOf(list), g0 = grp(best.state);
+    // النجمة لحساب يعمل، أو لحساب لم يُفحص بعد وصلاحيته معروفة — لا لمحظور أو منتهٍ
+    const known = g0==='ok' || (g0==='pending' && (best.unlimited || (best.days_left ?? -1) >= 0));
     for(const r of list) dupInfo[r.id] = {count:list.length, best: known && r===best};
   }
 }
@@ -3186,7 +3242,7 @@ function cellHtml(c, r, i){
     case 'st': return `<td><span class="b ${cls}">${lbl}</span>${changeBadge(r) ? '<br>'+changeBadge(r) : ''}</td>`;
     case 'host': {
       const di = dupInfo[r.id];
-      const dupBadge = di ? `<span class="dup" title="سيرفر مكرر بمستخدمين مختلفين (${di.count} مرات)">🔁${di.count}</span>${di.best?'<span class="best" title="الأطول صلاحية بين المكرر">⭐</span>':''}` : '';
+      const dupBadge = di ? `<span class="dup" title="سيرفر مكرر بمستخدمين مختلفين (${di.count} مرات)">🔁${di.count}</span>${di.best?'<span class="best" title="الأفضل بين المكرر: يعمل، ثم الأطول صلاحية">⭐</span>':''}` : '';
       const adb = (r.adult && r.adult.adult) ? `<span class="adb" data-act="unadult" title="يحتوي محتوى للكبار:\n${esc(r.adult.hits.slice(0,10).join('\n'))}\n\n(اضغط لإزالة العلامة إن كان التصنيف خاطئاً)">🔞</span>` : '';
       const vpnOn = r.vpnMark===true || (r.viaProxy && r.vpnMark!==false);
       const via = adb + (vpnOn ? `<span class="viap" data-act="unvpn" style="cursor:pointer" title="${r.viaProxy ? 'يعمل عبر VPN فقط' : 'علامة تذكير: يحتاج VPN'}\n(اضغط لإزالة العلامة)">🛡️ VPN</span>` : '') + (r.ua ? `<span class="viap" title="هوية مخصصة: ${esc(r.ua)}">🪪</span>` : '');
@@ -3198,22 +3254,22 @@ function cellHtml(c, r, i){
     case 'pass': return `<td><input type="text" class="datain ltr" data-id="${r.id}" data-f="password" value="${esc(r.password)}"></td>`;
     case 'exp': return `<td class="ltr">${r.exp_date ? esc(r.exp_date) : (r.unlimited ? '∞' : '—')}</td>`;
     case 'days': return `<td>${daysTxt(r)}</td>`;
-    case 'conn': return `<td class="ltr">${(r.max_cons!=null || r.active_cons!=null) ? `${r.active_cons ?? '?'} / ${r.max_cons ?? '?'}` : '—'}</td>`;
-    case 'ping': return `<td class="ltr">${r.ping_ms!=null ? r.ping_ms+' ms' : '—'}</td>`;
+    case 'conn': return `<td class="ltr">${(r.max_cons!=null || r.active_cons!=null) ? esc(`${r.active_cons ?? '?'} / ${r.max_cons ?? '?'}`) : '—'}</td>`;
+    case 'ping': return `<td class="ltr">${r.ping_ms!=null ? esc(r.ping_ms)+' ms' : '—'}</td>`;
     case 'q': {
       if(r.deepBusy) return '<td class="small">⏳</td>';
       const q = QL[r.quality]; if(!q) return '<td>—</td>';
-      return `<td><span class="b ${q[1]}" title="${esc(r.deepMsg||'')}">${q[0]}</span>${r.kbps?`<div class="small ltr">${r.kbps} kbps</div>`:''}</td>`;
+      return `<td><span class="b ${q[1]}" title="${esc(r.deepMsg||'')}">${q[0]}</span>${r.kbps?`<div class="small ltr">${esc(r.kbps)} kbps</div>`:''}</td>`;
     }
     case 'score': { const s = scoreOf(r); return `<td class="score" style="color:${s==null?'var(--mute)':s>=75?'var(--ok)':s>=50?'var(--warn)':'var(--bad)'}">${s==null?'—':s}</td>`; }
     case 'chs': {
       const x = r.chs; if(!x) return '<td class="small">—</td>';
       if(x.busy) return '<td class="small">⏳ جاري البحث</td>';
       if(x.error) return `<td class="small" title="${esc(x.error)}" style="color:var(--off)">تعذّر</td>`;
-      if(!x.count) return `<td class="small" title="من أصل ${x.total} قناة">لا يوجد</td>`;
+      if(!x.count) return `<td class="small" title="من أصل ${esc(x.total)} قناة">لا يوجد</td>`;
       const v = x.verified, vb = !v ? '' : v.ok ? ' <span title="تم التأكد أن «'+esc(v.name)+'» تبث">✅</span>' : ' <span title="'+esc((v.name||'')+': '+(v.why||'لا تبث'))+'">⚠️</span>';
       const by = x.by || {live:x.count}, KI = {live:'📺', vod:'🎬', series:'📂'};
-      const lbl = ['live','vod','series'].filter(k => by[k]).map(k => KI[k] + ' ' + by[k]).join(' ') || ('📺 ' + x.count);
+      const lbl = ['live','vod','series'].filter(k => by[k]).map(k => KI[k] + ' ' + esc(by[k])).join(' ') || ('📺 ' + esc(x.count));
       return `<td><button class="chbtn" data-act="chs" title="${esc((x.matches||[]).slice(0,8).map(m=>m.name).join('، '))}">${lbl}</button>${vb}</td>`;
     }
     case 'note': return `<td><input type="text" class="notein" data-id="${r.id}" value="${esc(r.note||'')}" placeholder="#وسم أو ملاحظة"></td>`;
@@ -3675,6 +3731,46 @@ $('#bkClear').onclick = () => { rows.forEach(r => r.sel=false); render(); };
 // ---------------- حفظ/استيراد المشروع ----------------
 const PROJ_FIELDS = ['host','username','password','type','portal','mac','isFull','m3uurl','rawM3u','m3uKind','title','userState','portalType','exportedId','autoRefresh','state','status','exp_ts','exp_date','days_left',
   'unlimited','active_cons','max_cons','trial','created','channels','ping_ms','server_tz','message','m3u','viaProxy','proxyUsed','note','quality','kbps','deepMsg','ua','adult','hiddenCats','vpnMark'];
+// كل قيمة قادمة من ملف تُحوَّل إلى نوعها الصحيح قبل عرضها — ملف من شخص آخر لا يستطيع إدخال كود
+const NUM_F = ['exp_ts','days_left','active_cons','max_cons','channels','ping_ms','kbps','ttfb'], BOOL_F = ['unlimited','viaProxy','isFull','autoRefresh'];
+const toNum = v => { const n = (typeof v==='string' && v.trim()!=='') ? Number(v) : v; return (typeof n==='number' && isFinite(n)) ? n : null; };
+const isObj = v => !!v && typeof v==='object' && !Array.isArray(v);
+const strList = v => Array.isArray(v) ? v.filter(x => typeof x==='string' || typeof x==='number').map(String) : [];
+function cleanRow(a, strict){
+  const o = {};
+  for(const k of (strict ? PROJ_FIELDS : Object.keys(a||{}))){
+    const v = a[k]; if(v===undefined) continue;
+    if(NUM_F.includes(k)) o[k] = toNum(v);
+    else if(BOOL_F.includes(k)) o[k] = v===true;
+    else if(k==='trial' || k==='vpnMark'){ if(v===true || v===false) o[k] = v; }
+    else if(k==='state') o[k] = (Object.hasOwn(ST, v) && v!=='checking') ? v : 'pending';
+    else if(k==='quality') o[k] = Object.hasOwn(QL, v) ? v : '';
+    else if(k==='type' || k==='portalType') o[k] = ['xtream','stalker','m3u'].includes(v) ? v : 'xtream';
+    else if(k==='adult'){ if(isObj(v)){ o[k] = {adult:v.adult===true, hits:strList(v.hits)}; if(v.manual===true) o[k].manual = true; } }
+    else if(k==='hiddenCats'){ if(isObj(v)) o[k] = {live:strList(v.live), vod:strList(v.vod), series:strList(v.series)}; }
+    else if(k==='userState'){ if(isObj(v)){ const u = Object.assign({}, v); ['hiddenCategories','hiddenGroupTitles','favorites','recentlyViewed'].forEach(x => { if(x in u && !Array.isArray(u[x])) delete u[x]; }); o[k] = u; } else o[k] = null; }
+    else if(PROJ_FIELDS.includes(k)) o[k] = v===null ? null : (typeof v==='string' ? v : (typeof v==='number' || typeof v==='boolean') ? String(v) : '');
+    else o[k] = v;                                              // حقول داخلية (جلسة هذا الجهاز فقط)
+  }
+  return o;
+}
+// الأيام المتبقية تُحسب من تاريخ الانتهاء في كل مرة، لا من آخر فحص
+function refreshExpiry(list){
+  const now = Date.now()/1000; let n = 0;
+  list.forEach(r => {
+    if(r.unlimited || r.state==='checking') return;
+    if(!r.exp_ts && /^\d{4}-\d\d-\d\d/.test(r.exp_date||'')){ const t = Date.parse(String(r.exp_date).trim().replace(' ', 'T')); if(!isNaN(t)) r.exp_ts = Math.floor(t/1000); }
+    if(!(r.exp_ts > 0)) return;
+    const d = Math.floor((r.exp_ts - now)/86400);
+    if(r.days_left !== d){ r.days_left = d; n++; }
+    if(r.exp_ts < now && grp(r.state)==='ok'){ r.state = 'expired'; r.message = 'انتهى الاشتراك حسب تاريخه — أعد الفحص إن جُدّد'; n++; }
+  });
+  return n;
+}
+setInterval(() => {                                             // البرنامج مفتوح لأيام: حدّث كل 10 دقائق
+  const ae = document.activeElement; if(running || (ae && ae.closest && ae.closest('#tb,#fmenu')) || $('#fmenu').classList.contains('on')) return;
+  if(refreshExpiry(rows)) render();
+}, 600000);
 function exportProject(){
   if(!rows.length) return toast('لا توجد سيرفرات لحفظها');
   const payload = {app:'IPTV_Checker', format:1, exported_at:new Date().toISOString(), count:rows.length,
@@ -3701,7 +3797,9 @@ function importProject(data){
   if(!Array.isArray(arr) || !arr.length){ toast('لا توجد سيرفرات في الملف'); return 0; }
   const valid = a => a && (a.type==='stalker' ? (a.portal&&a.mac) : a.type==='m3u' ? !!a.m3uurl : (a.host&&a.username&&a.password));
   const byKey = {}; rows.forEach(r => byKey[key(r)] = r); let added=0;
-  for(const a of arr){
+  for(const raw of arr){
+    if(!isObj(raw)) continue;
+    const a = cleanRow(raw, true);
     if(!valid(a)) continue;
     const k = key(a);
     const ex = byKey[k];
@@ -3711,6 +3809,7 @@ function importProject(data){
     if(!r.m3u && r.type==='xtream') r.m3u = `${a.host}/get.php?username=${encodeURIComponent(a.username)}&password=${encodeURIComponent(a.password)}&type=m3u_plus&output=ts`;
     rows.push(r); byKey[k]=r; added++;
   }
+  refreshExpiry(rows);
   if(added){ $('#sort').value = 'orig'; filter = 'all'; $('#q').value=''; }   // اعرض بترتيب الاستيراد نفسه
   render();
   msg(added ? `تم استيراد ${added} سيرفر بنفس ترتيب المصدر. (الترتيب على «يدوي» — أي اختيار ترتيب آخر سيعيد الترتيب).` : 'كل السيرفرات في الملف موجودة مسبقاً.');
@@ -4808,7 +4907,7 @@ $('#tb').onclick = async e => {
     const g = gb.closest('tr').dataset.g, grpRows = rows.filter(r => keyHost(r.host)===g);
     if(gb.dataset.gact==='check') return runChecks(grpRows);
     let keep;
-    if(gb.dataset.gact==='best'){ keep = grpRows.filter(r => dupInfo[r.id] && dupInfo[r.id].best); if(!keep.length) return toast('لم يُحدد الأفضل بعد — افحص المجموعة أولاً'); }
+    if(gb.dataset.gact==='best'){ keep = grpRows.filter(r => dupInfo[r.id] && dupInfo[r.id].best); if(!keep.length) return toast('لا يوجد حساب مؤكد أنه يعمل في هذه المجموعة — افحصها أولاً، أو حدّد ما تريد إبقاءه'); }
     else { keep = grpRows.filter(r => r.sel); if(!keep.length) return toast('حدّد الحساب الذي تريد إبقاءه في هذه المجموعة'); }
     delRows(grpRows.filter(r => !keep.includes(r)).map(r => r.id));
     return;
@@ -4897,8 +4996,8 @@ function moveRow(id, dir){
 $('#btnReverse').onclick = () => { if(!rows.length) return toast('لا توجد سيرفرات'); bakeOrder(); rows.reverse(); render(); saveNow(); msg('تم عكس الترتيب.'); };
 function bestOf(list){
   const sv = r => r.unlimited ? 1e12 : (r.days_left!=null ? r.days_left : -1e12);
-  const og = r => grp(r.state)==='ok' ? 0 : 1;
-  return list.slice().sort((a,b) => (sv(b)-sv(a)) || (og(a)-og(b)) || ((scoreOf(b)??-1)-(scoreOf(a)??-1)) || ((a.ping_ms??1e9)-(b.ping_ms??1e9)))[0];
+  const RK = {ok:0, pending:1, offline:2, expired:3, bad:4}, og = r => RK[grp(r.state)] ?? 5;
+  return list.slice().sort((a,b) => (og(a)-og(b)) || (sv(b)-sv(a)) || ((scoreOf(b)??-1)-(scoreOf(a)??-1)) || ((a.ping_ms??1e9)-(b.ping_ms??1e9)))[0];
 }
 $('#btnDedup').onclick = () => {
   if(!rows.length) return toast('لا توجد سيرفرات');
@@ -4913,7 +5012,7 @@ $('#btnDedup').onclick = () => {
   }
   if(!removed) return toast('لا توجد سيرفرات مكررة');
   const warn = unknown ? `\n\nتنبيه: ${unknown} مجموعة غير مفحوصة، فسيُبقى منها الأول. يُفضّل الفحص أولاً.` : '';
-  if(!confirm(`سيتم حذف ${removed} سيرفراً مكرراً مع إبقاء الأفضل (الأطول صلاحية) في كل مجموعة.${warn}\n\nهل تتابع؟`)) return;
+  if(!confirm(`سيتم حذف ${removed} سيرفراً مكرراً مع إبقاء الأفضل في كل مجموعة (الذي يعمل أولاً، ثم الأطول صلاحية).${warn}\n\nهل تتابع؟`)) return;
   delRows(rows.filter(r => !keep.has(r.id)).map(r => r.id));
   msg(`تم حذف ${removed} سيرفراً مكرراً، مع إبقاء الأفضل في كل مجموعة.`);
 };
@@ -4984,17 +5083,17 @@ async function openDetails(r){
   const t = r.type||'xtream';
   $('#dtHost').textContent = r.host; $('#dt').classList.add('on');
   const cell = (k,v) => `<div><b>${k}</b>${v==null||v===''?'—':v}</div>`;
-  const base = [cell('الحالة', esc((ST[r.state]||ST.error)[0])), cell('الانتهاء', esc(r.exp_date || (r.unlimited?'غير محدود':''))), cell('الأيام المتبقية', r.unlimited?'∞':(r.days_left ?? '')),
-    cell('الاتصالات', (r.max_cons!=null||r.active_cons!=null) ? `${r.active_cons ?? '?'} / ${r.max_cons ?? '?'}` : ''), cell('تاريخ الإنشاء', esc(r.created||'')), cell('تجريبي', r.trial==null?'':(r.trial?'نعم':'لا')),
-    cell('الاستجابة', r.ping_ms!=null ? r.ping_ms+' ms':''), cell('التقييم', scoreOf(r) ?? ''), cell('عدد القنوات', tnum(r.channels)), cell('المنطقة الزمنية', esc(r.server_tz||'')),
+  const base = [cell('الحالة', esc((ST[r.state]||ST.error)[0])), cell('الانتهاء', esc(r.exp_date || (r.unlimited?'غير محدود':''))), cell('الأيام المتبقية', r.unlimited?'∞':esc(r.days_left ?? '')),
+    cell('الاتصالات', (r.max_cons!=null||r.active_cons!=null) ? esc(`${r.active_cons ?? '?'} / ${r.max_cons ?? '?'}`) : ''), cell('تاريخ الإنشاء', esc(r.created||'')), cell('تجريبي', r.trial==null?'':(r.trial?'نعم':'لا')),
+    cell('الاستجابة', r.ping_ms!=null ? esc(r.ping_ms)+' ms':''), cell('التقييم', scoreOf(r) ?? ''), cell('عدد القنوات', tnum(r.channels)), cell('المنطقة الزمنية', esc(r.server_tz||'')),
     cell('محتوى للكبار', (r.adult ? (r.adult.adult ? '🔞 نعم — ' + esc(r.adult.hits.slice(0,6).join('، ')) : (r.adult.manual ? 'لا (أُزيلت العلامة يدوياً)' : 'لا')) : 'لم يُفحص') +
       (r.adult && r.adult.adult ? ' <button class="sec" id="dtUnAdult" style="padding:2px 8px;font-size:12px">إزالة العلامة</button>' : '') +
       (r.adult && r.adult.manual ? ' <button class="sec" id="dtReAdult" style="padding:2px 8px;font-size:12px">إعادة الفحص التلقائي</button>' : '') +
       (!(r.adult && r.adult.adult) ? ' <button class="sec" id="dtAddAdult" style="padding:2px 8px;font-size:12px">إضافة علامة 🔞</button>' : '')),
     cell('علامة VPN', (vpnShown(r) ? '🛡️ موجودة' : 'لا') + ` <button class="sec" id="dtVpn" style="padding:2px 8px;font-size:12px">${vpnShown(r) ? 'إزالة العلامة' : 'إضافة علامة 🛡️'}</button>`),
     cell('العنوان الفعلي', esc(r.base||'')), cell('ملاحظة العنوان', esc(r.scheme_note||''))].join('');
-  const hist = (r.hist||[]).slice().reverse().map(h => `<tr><td>${new Date(h.t*1000).toLocaleString()}</td><td>${esc((ST[h.s]||ST.error)[0])}</td><td>${h.e?new Date(h.e*1000).toLocaleDateString():'—'}</td><td>${h.ms!=null?h.ms+' ms':'—'}</td></tr>`).join('');
-  const deep = r.deepRes ? `<h4>الفحص العميق: <span class="b ${(QL[r.quality]||[])[1]||''}">${(QL[r.quality]||['—'])[0]}</span> <span class="small">${esc(r.deepMsg||'')}</span></h4><table class="tbl2"><tr><th>القناة</th><th>نجح</th><th>TTFB</th><th>kbps</th><th>ملاحظة</th></tr>${(r.deepRes.samples||[]).map(s => `<tr><td>${esc(s.name||'')}</td><td>${s.ok?'✅':'❌'}</td><td>${s.ttfb!=null?s.ttfb+' ms':'—'}</td><td>${s.kbps ?? '—'}</td><td>${esc(s.why||'')}</td></tr>`).join('')}</table>` : '';
+  const hist = (r.hist||[]).slice().reverse().map(h => `<tr><td>${new Date(h.t*1000).toLocaleString()}</td><td>${esc((ST[h.s]||ST.error)[0])}</td><td>${h.e?new Date(h.e*1000).toLocaleDateString():'—'}</td><td>${h.ms!=null?esc(h.ms)+' ms':'—'}</td></tr>`).join('');
+  const deep = r.deepRes ? `<h4>الفحص العميق: <span class="b ${(QL[r.quality]||[])[1]||''}">${(QL[r.quality]||['—'])[0]}</span> <span class="small">${esc(r.deepMsg||'')}</span></h4><table class="tbl2"><tr><th>القناة</th><th>نجح</th><th>TTFB</th><th>kbps</th><th>ملاحظة</th></tr>${(r.deepRes.samples||[]).map(s => `<tr><td>${esc(s.name||'')}</td><td>${s.ok?'✅':'❌'}</td><td>${s.ttfb!=null?esc(s.ttfb)+' ms':'—'}</td><td>${esc(s.kbps ?? '—')}</td><td>${esc(s.why||'')}</td></tr>`).join('')}</table>` : '';
   $('#dtBody').innerHTML = `<div class="mgrid">${base}</div><div id="dtExtra" class="small">⏳ جاري جلب التفاصيل من السيرفر...</div>${deep}
     ${hist ? `<h4>سجل الفحوص</h4><table class="tbl2"><tr><th>الوقت</th><th>الحالة</th><th>الانتهاء</th><th>الاستجابة</th></tr>${hist}</table>` : ''}
     <div class="row" style="margin-top:12px"><button id="dtDeep" class="sec">⚡ فحص بث فعلي الآن</button><button id="dtUa" class="sec">🪪 هوية المشغّل: ${esc(uaName(r.ua))}</button></div>`;
@@ -5090,7 +5189,7 @@ $('#bkmTb').onclick = async e => {
   let r; try{ r = await api('/api/session', {op:'restore', name:b.dataset.n}); }catch(e){ return toast('تعذّرت الاستعادة'); }
   const d = r && r.data; if(!d || !Array.isArray(d.rows)) return toast('النسخة تالفة');
   const old = rows;
-  rows = d.rows; seq = Math.max(seq, d.seq||0, ...rows.map(x => x.id||0));
+  rows = d.rows.filter(isObj).map(x => cleanRow(x)); refreshExpiry(rows); seq = Math.max(seq, d.seq||0, ...rows.map(x => x.id||0));
   closeOv('#bkm'); closeOv('#st'); render(); saveNow();
   toast(`تمت استعادة ${rows.length} سيرفر`, '↩ تراجع', () => { rows = old; render(); saveNow(); }, 15000);
 };
@@ -5124,7 +5223,7 @@ async function checkUpdate(force){
         `<a href="${esc(u.url)}" target="_blank" rel="noopener" style="color:#93c5fd">صفحة الإصدار</a> <span id="updSt" class="small"></span>`;
       el.classList.add('on');
       if(u.auto) $('#updGo').onclick = runUpdate;
-    } else if(force){ toast('أنت تستخدم أحدث إصدار'); }
+    } else if(force){ toast(u && u.error ? '⚠️ ' + u.error : 'أنت تستخدم أحدث إصدار', null, null, u && u.error ? 6000 : 0); }
   }catch(e){ if(force) toast('تعذّر التحقق من التحديثات'); }
 }
 async function runUpdate(){
@@ -5186,7 +5285,7 @@ async function restoreSession(){
     const d = r.data; if(!d) return;
     if(d.ui) UI = Object.assign(UI, d.ui, {hidden:Array.isArray(d.ui.hidden)?d.ui.hidden:UI.hidden});
     if(Array.isArray(d.rows) && d.rows.length){
-      rows = d.rows; seq = Math.max(d.seq||0, ...rows.map(x => x.id||0));
+      rows = d.rows.filter(isObj).map(x => cleanRow(x)); refreshExpiry(rows); seq = Math.max(d.seq||0, ...rows.map(x => x.id||0));
       if(d.sort) $('#sort').value = d.sort; if(d.filter) filter = d.filter;
       toast(`تمت استعادة الجلسة السابقة (${rows.length} سيرفر)`, '🗑 ابدأ من جديد', () => {
         if(!confirm(`سيتم مسح كل السيرفرات (${rows.length}) من القائمة.\nيمكنك التراجع مباشرة بعدها، أو استعادتها لاحقاً من الإعدادات ← استعادة جلسة سابقة.\n\nهل تتابع؟`)) return;
@@ -5693,6 +5792,14 @@ def main():
             apply_proxy(pxy)
     except Exception:
         pass
+    if '--selftest' in sys.argv:                         # يستخدمه البناء الآلي: هل النسخة المبنية تتحقق من الشهادات؟
+        try:
+            _fetch_text('https://github.com/robots.txt', _secure_opener(), timeout=20, limit=100_000)
+        except Exception as e:
+            print('selftest FAILED:', e)
+            sys.exit(1)
+        print('selftest OK', VERSION)
+        return
     args = [a for a in sys.argv[1:] if not a.startswith('-')]
     if args:
         return run_cli(args[0])
