@@ -16,7 +16,9 @@ import time
 import socket
 import base64
 import atexit
+import queue
 import random
+import select
 import secrets
 import hashlib
 import shutil
@@ -32,7 +34,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "7.9"
+VERSION = "8.0"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -188,7 +190,7 @@ def save_cfg(d):
 DEFAULT_SETTINGS = {'per_domain': 2, 'ffmpeg_path': '', 'ext_player': 'auto', 'ext_player_path': '',
                     'ext_direct': False, 'updates': True, 'auto_hours': 0, 'deep_default': False,
                     'count_default': False, 'timeout': 15, 'conc': 8, 'adult_scan': True, 'ua_auto': True, 'window_engine': 'auto', 'noport': True,
-                    'test_channels': ''}
+                    'test_channels': '', 'notify': True, 'notify_days': 3}
 
 
 def get_settings():
@@ -222,6 +224,40 @@ def log_event(kind, msg):
     _LOG.append({'t': time.strftime('%H:%M:%S'), 'k': kind, 'm': _redact(msg)[:300]})
 
 
+# ---- إشعارات النظام ----
+def notify_cmd(title, body, plat=None):
+    """أمر إظهار إشعار النظام (النص يمر كوسيط أو متغير بيئة، ولا يُدمج داخل الأمر)."""
+    plat = plat or sys.platform
+    title, body = str(title)[:120], str(body)[:400]
+    if plat == 'darwin':
+        return ['osascript', '-e', 'on run argv', '-e', 'display notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"',
+                '-e', 'end run', title, body], {}
+    if plat.startswith('win'):
+        ps = ("$ErrorActionPreference='Stop';"
+              "[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];"
+              "$x=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+              "$t=$x.GetElementsByTagName('text');"
+              "[void]$t.Item(0).AppendChild($x.CreateTextNode($env:MO_T));[void]$t.Item(1).AppendChild($x.CreateTextNode($env:MO_B));"
+              "$id='{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
+              "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))")
+        return ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], {'MO_T': title, 'MO_B': body}
+    return ['notify-send', '--', title, body], {}
+
+
+def notify(title, body):
+    try:
+        cmd, env = notify_cmd(title, body)
+        kw = {'creationflags': 0x08000000} if os.name == 'nt' else {}
+        p = subprocess.run(cmd, env=dict(os.environ, **env), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, timeout=20, **kw)
+        if p.returncode:
+            log_event('notify', 'تعذّر إظهار الإشعار: ' + p.stderr.decode('utf-8', 'replace')[:200])
+        return p.returncode == 0
+    except Exception as e:
+        log_event('notify', f'تعذّر إظهار الإشعار: {e}')
+        return False
+
+
 # ---- سجل تاريخي لنتائج الفحص ----
 _HIST = None
 _HIST_DIRTY = False
@@ -247,11 +283,32 @@ def hist_record(key, out):
         lst = h.setdefault(key, [])
         prev = lst[-1] if lst else None
         lst.append(e)
-        del lst[:-40]
+        del lst[:-60]
         while len(h) > 4000:
             h.pop(next(iter(h)))
         _HIST_DIRTY = True
         return prev, list(lst[-10:])
+
+
+def _hist_all(key):
+    with _HIST_LOCK:
+        return list(_hist_load().get(key) or [])
+
+
+def stability(lst):
+    """نسبة الثبات: كم مرة وجدنا السيرفر يعمل من آخر الفحوص. الفحوص المتلاحقة (أقل من 3 دقائق) تُحسب فحصاً واحداً،
+    والمنتهي أو الخاطئ لا يدخل في الحساب لأنه ليس عطلاً."""
+    runs = []
+    for e in lst:
+        ok = {'active': 1, 'active_m3u': 1, 'offline': 0, 'error': 0}.get(e.get('s'))
+        if ok is None:
+            continue
+        if runs and e.get('t', 0) - runs[-1][0] < 180:
+            runs[-1] = (runs[-1][0], ok)
+        else:
+            runs.append((e.get('t', 0), ok))
+    n = len(runs)
+    return {'n': n, 'ok': sum(x[1] for x in runs), 'since': runs[0][0]} if n else None
 
 
 def hist_flush():
@@ -2866,20 +2923,23 @@ def rewrite_hls(text, base_url, wrap):
     return '\n'.join(out) + '\n'
 
 
-def open_upstream(url, srv, rng=None, timeout=20):
+def open_upstream(url, srv, rng=None, timeout=20, ua_only=None):
     try:
         op = _opener_for(srv.get('proxy', ''))
     except Exception as e:
         return None, e
     err = None
-    for ua in [x for x in (srv.get('ua') or _cur_ua(),) if x] + [UA, 'Mozilla/5.0', '']:
+    uas = [x for x in (srv.get('ua') or _cur_ua(),) if x] + [UA, 'Mozilla/5.0', '']
+    for ua in (uas if ua_only is None else [ua_only]):
         headers = {'Accept': '*/*', 'Connection': 'close'}
         if ua:
             headers['User-Agent'] = ua
         if rng:
             headers['Range'] = rng
         try:
-            return op.open(urllib.request.Request(url, headers=headers), timeout=timeout), None
+            up = op.open(urllib.request.Request(url, headers=headers), timeout=timeout)
+            up.mo_ua = ua
+            return up, None
         except urllib.error.HTTPError as e:
             err = e
             if e.code in (401, 403, 455):
@@ -2889,6 +2949,436 @@ def open_upstream(url, srv, rng=None, timeout=20):
             err = e
             break
     return None, err
+
+
+# ---------------- تشغيل طويل بلا انقطاع ----------------
+_TS33 = 1 << 33
+
+
+def _sdiff(a, b):
+    """فرق بين توقيتين (33 بت) مع مراعاة الالتفاف."""
+    d = (a - b) % _TS33
+    return d - _TS33 if d >= _TS33 // 2 else d
+
+
+def _rd_ts(b, i):
+    return ((b[i] >> 1 & 7) << 30) | (b[i + 1] << 22) | (b[i + 2] >> 1 << 15) | (b[i + 3] << 7) | (b[i + 4] >> 1)
+
+
+def _wr_ts(b, i, v):
+    b[i] = (b[i] & 0xF1) | (v >> 30 & 7) << 1
+    b[i + 1] = v >> 22 & 255
+    b[i + 2] = (v >> 15 & 127) << 1 | 1
+    b[i + 3] = v >> 7 & 255
+    b[i + 4] = (v & 127) << 1 | 1
+
+
+class TsStitch:
+    """يلصق بث MPEG-TS بعد إعادة الاتصال بالسيرفر: يحذف المكرر، ويسد الفراغ، ويكمل التوقيت والعدّادات،
+    فيستمر المشغّل كأن الاتصال لم ينقطع. قبل أول انقطاع تمر الحزم كما هي دون تعديل."""
+    MAX_FWD = 90000            # قفزة أكبر من ثانية = فراغ يجب سدّه
+    MAX_BACK = 30 * 90000      # رجوع حتى 30 ثانية = مخزون مكرر من السيرفر
+
+    def __init__(self):
+        self.rest = b''
+        self.buf = {}          # pid -> حزم الإطار الجاري (لا يُرسل إلا كاملاً)
+        self.dts = {}          # pid -> آخر توقيت أُرسل
+        self.cc = {}
+        self.clock = None      # المسار الذي نضبط عليه التوقيت (الفيديو إن وُجد)
+        self.video = set()
+        self.off = 0
+        self.touched = False   # هل بدأنا التعديل؟
+        self.mode = 'run'      # run | dedupe | key
+        self.step = 3600
+        self.since = 0.0
+        self.d0 = 0
+        self.first = True
+        self.stats = {'joins': 0, 'jumps': 0}
+
+    def reconnect(self):
+        """اتصال جديد: تجاهل الإطار الناقص وابحث عن موضع اللصق."""
+        self.rest = b''
+        self.buf = {}
+        if self.dts:
+            self.mode, self.since, self.touched = 'dedupe', 0.0, True
+            self.stats['joins'] += 1
+
+    def _key(self, pkts):
+        p = pkts[0]
+        if p[3] & 0x20 and p[4] and p[5] & 0x40:
+            return True
+        d = b''.join(bytes(x[4 + (1 + x[4] if x[3] & 0x20 else 0):]) for x in pkts[:4])
+        for m in re.finditer(rb'\x00\x00\x01(.)', d[9:], re.S):
+            c = m.group(1)[0]
+            if c == 0xB3 or c & 0x9F in (5, 7) and c & 0x60 or c & 0x81 == 0 and (c >> 1) in (19, 20, 21, 32, 33):
+                return True
+        return False
+
+    def _emit(self, pid, out):
+        """يرسل إطاراً مكتملاً أو يسقطه حسب وضع اللصق."""
+        pkts = self.buf.pop(pid, None)
+        if not pkts:
+            return
+        p = pkts[0]
+        o = 4 + (1 + p[4] if p[3] & 0x20 else 0)
+        ts = None
+        if o + 19 <= 188 and p[o + 7] & 0x80:
+            pts_i, dts_i = o + 9, (o + 14 if p[o + 7] & 0x40 else None)
+            ts = _rd_ts(p, dts_i or pts_i)
+        elif o + 14 <= 188 and p[o + 7] & 0x80 and not p[o + 7] & 0x40:
+            pts_i, dts_i = o + 9, None
+            ts = _rd_ts(p, pts_i)
+        if ts is None:
+            if self.mode == 'run':
+                self._out(pid, pkts, out)
+            return
+        if pid in self.video:
+            if self.clock not in self.video:
+                self.clock = pid
+        elif self.clock is None:
+            self.clock = pid
+        if self.first:
+            self.first = False
+            if ts > _TS33 - 12 * 3600 * 90000:        # التوقيت قارب على الالتفاف — أبعده عنه
+                self.off, self.touched = 900000 - ts, True
+        t = (ts + self.off) % _TS33
+        last = self.dts.get(pid)
+        if pid == self.clock and self.dts.get(pid) is not None:
+            d = _sdiff(t, last)
+            if self.mode == 'run':
+                if d > self.MAX_FWD or d < -90000:
+                    self.mode, self.touched, self.since = 'key', True, 0.0
+                    self.stats['jumps'] += 1
+                elif 0 < d < 18000:
+                    self.step = d
+            elif self.mode == 'dedupe':
+                now = time.monotonic()
+                if not self.since:
+                    self.since, self.d0 = now, d
+                el = now - self.since
+                # هل سيصل المكرر إلى موضعنا قريباً؟ (المخزون يصل دفعة واحدة، والبث الذي بدأ من جديد يصل ببطء)
+                slow = el > 0.7 and -d * el > 1.2 * 90000 * max(el * 0.01, (d - self.d0) / 90000)
+                if 0 < d <= max(3 * self.step, 18000):
+                    self.mode = 'run'
+                elif d > 0 or d < -self.MAX_BACK or slow or el > 2.5:
+                    self.mode, self.since = 'key', 0.0
+            if self.mode == 'key':
+                now = time.monotonic()
+                self.since = self.since or now
+                if pid not in self.video or self._key(pkts) or now - self.since > 6:
+                    top = last
+                    for q, v in self.dts.items():
+                        if q != pid and 0 < _sdiff(v, top) < 45000:
+                            top = v
+                    self.off = (self.off + _sdiff((top + self.step) % _TS33, t)) % _TS33
+                    t = (ts + self.off) % _TS33
+                    self.mode, self.since = 'run', 0.0
+        if pid != self.clock:
+            d = _sdiff(t, last) if last is not None else None
+            if self.mode != 'run' and not (self.mode == 'dedupe' and d is not None and 0 < d < 45000):
+                return
+            if self.touched and d is not None and -self.MAX_BACK < d <= 0:
+                return                                 # صوت مكرر
+            ref = self.dts.get(self.clock)
+            if ref is not None and abs(_sdiff(t, ref)) > 10 * 90000:
+                return                                 # توقيت من بث آخر قبل ضبطه
+        elif self.mode != 'run':
+            return
+        if self.touched and self.off:
+            _wr_ts(p, pts_i, (_rd_ts(p, pts_i) + self.off) % _TS33)
+            if dts_i:
+                _wr_ts(p, dts_i, t)
+        self.dts[pid] = t
+        self._out(pid, pkts, out)
+
+    def _out(self, pid, pkts, out):
+        if not self.touched:
+            self.cc[pid] = pkts[-1][3] & 15
+            out.extend(pkts)
+            return
+        cc = self.cc.get(pid, (pkts[0][3] - 1) & 15)
+        for p in pkts:
+            if p[3] & 0x10:
+                cc = (cc + 1) & 15
+            p[3] = (p[3] & 0xF0) | cc
+            if p[3] & 0x20 and p[4] >= 7 and p[5] & 0x10 and self.off:
+                v = (p[6] << 25) | (p[7] << 17) | (p[8] << 9) | (p[9] << 1) | (p[10] >> 7)
+                v = (v + self.off) % _TS33
+                p[6], p[7], p[8], p[9] = v >> 25 & 255, v >> 17 & 255, v >> 9 & 255, v >> 1 & 255
+                p[10] = (p[10] & 0x7F) | (v & 1) << 7
+            out.append(p)
+        self.cc[pid] = cc
+
+    def feed(self, data):
+        data = self.rest + data
+        i, n, out = 0, len(data), []
+        buf = self.buf
+        while i + 188 <= n:
+            if data[i] != 0x47:                        # فقدنا التزامن: ابحث عن بداية الحزمة التالية
+                j = data.find(b'\x47', i + 1)
+                while 0 <= j and j + 188 < n and data[j + 188] != 0x47:
+                    j = data.find(b'\x47', j + 1)
+                if j < 0:
+                    i = n
+                    break
+                i = j
+                continue
+            p = bytearray(data[i:i + 188])
+            i += 188
+            pid = (p[1] & 0x1F) << 8 | p[2]
+            if pid == 0x1FFF:
+                continue
+            if p[1] & 0x40:
+                o = 4 + (1 + p[4] if p[3] & 0x20 else 0)
+                if o + 9 <= 188 and p[3] & 0x10 and p[o] == 0 and p[o + 1] == 0 and p[o + 2] == 1:
+                    if 0xE0 <= p[o + 3] <= 0xEF:
+                        self.video.add(pid)
+                    if pid in buf:
+                        self._emit(pid, out)
+                    buf[pid] = [p]
+                    continue
+                buf.pop(pid, None)
+                self._out(pid, [p], out)
+            elif pid in buf:
+                q = buf[pid]
+                q.append(p)
+                if len(q) > 40000:                     # حماية من بث تالف
+                    buf.pop(pid)
+            elif self.mode == 'run' and (pid not in self.dts):
+                self._out(pid, [p], out)
+        self.rest = data[i:] if n - i < 188 * 4 else b''
+        return b''.join(out)
+
+
+class _Pump:
+    """يقرأ من السيرفر في خيط مستقل، فنكتشف توقف الإرسال وإغلاق المشغّل فوراً."""
+    def __init__(self, up, depth=24):
+        self.up, self.q, self.dead = up, queue.Queue(depth), False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _put(self, x):
+        while not self.dead:
+            try:
+                return self.q.put(x, timeout=1)
+            except queue.Full:
+                pass
+
+    def _run(self):
+        rd = getattr(self.up, 'read1', None) or self.up.read   # read1: يسلّم ما وصل فوراً
+        err = ''
+        try:
+            while not self.dead:
+                c = rd(131072)
+                if not c:
+                    break
+                self._put(c)
+        except Exception as e:
+            err = str(e) or type(e).__name__
+        self._put(None if not err else ('err', err))
+        try:
+            self.up.close()
+        except Exception:
+            pass
+
+    def close(self):
+        self.dead = True
+        for get in (lambda: self.up.fp.raw._sock, lambda: self.up.fp.fp.raw._sock):
+            try:
+                get().shutdown(socket.SHUT_RDWR)
+                break
+            except Exception:
+                pass
+
+
+def _client_gone(conn):
+    """هل أغلق المشغّل الاتصال؟ (دون انتظار)"""
+    try:
+        r, _, _ = select.select([conn], [], [], 0)
+        return bool(r) and conn.recv(1, socket.MSG_PEEK) == b''
+    except Exception:
+        return True
+
+
+_RETRY_WAIT = (0.2, 0.8, 1.5, 2, 3, 3, 4, 5)
+_LIVE_STALL = 8            # ثوانٍ بلا بيانات = البث متوقف (4 إذا كان البث منتظماً)
+_LIVE_GIVEUP = 60          # مدة المحاولة قبل تسليم الأمر للواجهة
+
+
+def _retryable(err):
+    """رفض مؤقت محتمل: السيرفر لم يحرر الاتصال السابق بعد، أو تعطّل لحظياً."""
+    return getattr(err, 'code', 0) in (401, 403, 429, 455, 458, 500, 502, 503, 504)
+
+
+def _nap(conn, sec):
+    """انتظار قصير يتوقف فور إغلاق المشغّل. يعيد False إذا أُغلق."""
+    end = time.monotonic() + sec
+    while True:
+        if _client_gone(conn):
+            return False
+        left = end - time.monotonic()
+        if left <= 0:
+            return True
+        time.sleep(min(0.15, left))
+
+
+def pump_live(up, url_of, srv, conn, write):
+    """بث حي مستمر: يعيد الاتصال بالسيرفر عند أي انقطاع ويلصق البث، والمشغّل لا يشعر."""
+    st, sent, fails, last_ok = TsStitch(), 0, 0, time.monotonic()
+    ua, head, gap, t_first = getattr(up, 'mo_ua', None), b'', 0.0, time.monotonic()
+    while True:
+        pump, got, why = _Pump(up), 0, 'أغلق السيرفر الاتصال'
+        t_data = time.monotonic()
+        try:
+            while True:
+                try:
+                    c = pump.q.get(timeout=0.5)
+                except queue.Empty:
+                    _touch()
+                    if _client_gone(conn):
+                        return
+                    calm = time.monotonic() - t_first > 12        # بعد 12 ثانية نعرف إيقاع السيرفر
+                    if time.monotonic() - t_data > (min(_LIVE_STALL, max(4, 2.5 * gap + 1)) if calm else _LIVE_STALL):
+                        why = 'توقف السيرفر عن الإرسال'
+                        break
+                    continue
+                if c is None:
+                    break
+                if isinstance(c, tuple):
+                    why = c[1]
+                    break
+                if got:
+                    gap = max(gap, time.monotonic() - t_data)
+                t_data = time.monotonic()
+                if head is not None:                   # أول البيانات: هل هو بث TS؟
+                    head += c
+                    if len(head) < 1504:
+                        continue
+                    c, head = head, None
+                    if not _looks_ts(c):
+                        st = None                      # ليس TS: مرّره كما هو
+                if not got and sent and st and c[:1] != b'\x47' and (b'<html' in c[:400].lower() or c[:7] == b'#EXTM3U'):
+                    why = 'رد غير متوقع من السيرفر'
+                    break
+                got += len(c)
+                d = st.feed(c) if st else c
+                if d:
+                    write(d)
+                    sent += len(d)
+                    last_ok = t_data
+                    _touch()
+                if got > 400_000:
+                    fails = 0
+        finally:
+            pump.close()
+        if head:                                       # رد قصير جداً
+            write(head)
+        if st is None or not sent:
+            return
+        log_event('stream', f'انقطع البث ({why}) — إعادة الوصل')
+        while True:                                    # إعادة الاتصال
+            if time.monotonic() - last_ok > _LIVE_GIVEUP:
+                return log_event('stream', 'تعذّرت إعادة الوصل')
+            if not _nap(conn, _RETRY_WAIT[min(fails, len(_RETRY_WAIT) - 1)]):
+                return
+            fails += 1
+            _touch()
+            try:
+                up, err = open_upstream(url_of(), srv, timeout=10, ua_only=ua)
+            except Exception as e:
+                up, err = None, e
+            if up is not None:
+                break
+            if fails == 6:
+                ua = None                              # ربما تغيّر المطلوب: جرّب كل الهويات
+        st.reconnect()
+
+
+def pump_file(up, url_of, srv, conn, write, start, total):
+    """فيلم أو حلقة: إذا قطع السيرفر الاتصال نكمل من آخر بايت وصل بدل إيقاف الفيلم."""
+    pos, end = start, total
+    ua, fails, skip, last_ok = getattr(up, 'mo_ua', None), 0, 0, time.monotonic()
+    while True:
+        pump, why = _Pump(up, 12), 'أغلق السيرفر الاتصال'
+        t_data = time.monotonic()
+        try:
+            while pos < end:
+                try:
+                    c = pump.q.get(timeout=0.5)
+                except queue.Empty:
+                    _touch()
+                    if _client_gone(conn):
+                        return
+                    if time.monotonic() - t_data > 10:
+                        why = 'توقف السيرفر عن الإرسال'
+                        break
+                    continue
+                if c is None:
+                    break
+                if isinstance(c, tuple):
+                    why = c[1]
+                    break
+                t_data = time.monotonic()
+                if skip:
+                    k = min(skip, len(c))
+                    skip -= k
+                    c = c[k:]
+                    if not c:
+                        continue
+                c = c[:end - pos]
+                write(c)
+                pos += len(c)
+                last_ok = t_data = time.monotonic()    # الكتابة قد تنتظر المشغّل طويلاً (المخزون ممتلئ)
+                fails = 0
+                _touch()
+        finally:
+            pump.close()
+        if pos >= end:
+            return
+        log_event('stream', f'انقطع الملف عند {pos * 100 // max(1, end)}% ({why}) — استكمال من نفس الموضع')
+        while True:
+            if time.monotonic() - last_ok > 60:
+                return log_event('stream', 'تعذّر استكمال الملف')
+            if not _nap(conn, _RETRY_WAIT[min(fails, len(_RETRY_WAIT) - 1)]):
+                return
+            fails += 1
+            _touch()
+            try:
+                up, err = open_upstream(url_of(), srv, f'bytes={pos}-', timeout=12, ua_only=ua)
+            except Exception as e:
+                up, err = None, e
+            if up is None:
+                if fails == 5:
+                    ua = None
+                continue
+            m = re.match(r'bytes (\d+)-', up.headers.get('Content-Range') or '')
+            if getattr(up, 'status', 200) == 206 and m and int(m.group(1)) == pos:
+                skip = 0
+                break
+            ln = int(up.headers.get('Content-Length') or 0)
+            if getattr(up, 'status', 200) == 200 and ln == end and pos <= 200_000_000:   # لا يدعم الاستكمال: تجاوز ما وصل
+                skip = pos
+                break
+            try:
+                up.close()
+            except Exception:
+                pass
+
+
+_HLS_KEEP = {}             # آخر قائمة سليمة لكل بث + رابطها النهائي
+_HLS_LOCK = threading.Lock()
+
+
+def _hls_get(key):
+    with _HLS_LOCK:
+        return dict(_HLS_KEEP.get(key) or {})
+
+
+def _hls_put(key, **kw):
+    now = time.time()
+    with _HLS_LOCK:
+        for k in [k for k, v in _HLS_KEEP.items() if now - v.get('at', 0) > 300]:
+            _HLS_KEEP.pop(k, None)
+        _HLS_KEEP.setdefault(key, {}).update(kw)
 
 
 def probe_upstream(url, srv):
@@ -3096,6 +3586,18 @@ body.nfs #pvVideo{width:100vw;height:100vh;max-height:100vh;border-radius:0}
 .tagb{display:inline-block;background:#2a2147;color:#c4b5fd;border-radius:6px;padding:0 5px;font-size:11px;margin-inline-start:4px}
 .menu{position:absolute;z-index:40;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 10px;display:none;min-width:180px;box-shadow:0 8px 24px rgba(0,0,0,.4)}
 .menu.on{display:block}
+.mw{position:relative;display:inline-block}
+.mlst.on{display:flex;flex-direction:column;gap:5px;min-width:210px}
+.mlst button{text-align:start;width:100%}
+.mlst hr{width:100%;border:0;border-top:1px solid var(--line);margin:2px 0}
+#bellm{right:auto;left:0;width:min(380px,86vw);max-height:60vh;overflow:auto;white-space:normal}
+#bellm .al{padding:7px 4px;border-bottom:1px solid var(--line);font-size:13px;cursor:pointer}
+#bellm .al:hover{background:#1c2530}
+#bellN{display:none;background:var(--bad);color:#fff;border-radius:9px;padding:0 6px;font-size:11px;font-weight:700}
+#bellN.on{display:inline-block}
+.priv [data-f=username]:not(:focus),.priv [data-f=password]:not(:focus),.priv #inp:not(:focus),.priv .sec-t,.priv .pblur label span{filter:blur(6px)}
+#btnPriv.on,#proxyChip{background:#1e3a5f;border-color:var(--acc);color:#fff}
+#proxyChip{padding:3px 10px;font-size:12px}
 .menu label{display:flex;gap:6px;padding:3px 2px;color:var(--text);cursor:pointer}
 #toast.act{pointer-events:auto}
 #toast .tbtn{margin-inline-start:12px;padding:3px 12px;font-size:13px}
@@ -3147,6 +3649,8 @@ body.compact #inCard{display:none}
   </div>
   <div class="hact">
     <button class="sec" id="btnCompact" title="إخفاء/إظهار خانة الإدخال لإعطاء الجدول مساحة أكبر">⬍ تكبير الجدول</button>
+    <button class="sec" id="btnPriv" title="إخفاء أسماء المستخدمين وكلمات المرور عند مشاركة الشاشة">🙈 إخفاء البيانات</button>
+    <span style="position:relative"><button class="sec" id="btnBell" title="التنبيهات: اشتراكات تقترب من الانتهاء وسيرفرات توقفت">🔔 <span id="bellN"></span></button><div class="menu" id="bellm"></div></span>
     <button class="sec" id="btnLog" title="سجل التشخيص">🧾 السجل</button>
     <button class="sec" id="btnSet" title="الإعدادات">⚙️ الإعدادات</button>
   </div>
@@ -3189,24 +3693,7 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
     <label class="opt"><input type="checkbox" id="retryproxy"> أعد تجربة غير العاملة عبر VPN أمريكي</label>
     <label class="opt" title="يجرّب بث 2-3 قنوات فعلياً ويقيس الجودة (أبطأ)"><input type="checkbox" id="deep"> فحص بث فعلي (عميق)</label>
     <label class="opt"><input type="checkbox" id="countch"> عدّ القنوات</label>
-  </div>
-  <div class="row">
-    <span class="small">🌐 بروكسي لتجاوز الحجب (اختياري):</span>
-    <input type="text" id="proxy" class="ltr" placeholder="http://user:pass@host:port" style="flex:1 1 180px;min-width:0">
-    <button class="sec" id="btnProxy">تفعيل واختبار</button>
-    <select id="proxyCC" title="الدولة المفضّلة للبروكسي التلقائي">
-      <option value="any">أي دولة</option>
-      <option value="eg">مصر</option>
-      <option value="sa">السعودية</option>
-      <option value="us">أمريكا</option>
-      <option value="gb">بريطانيا</option>
-      <option value="de">ألمانيا</option>
-      <option value="nl">هولندا</option>
-      <option value="fr">فرنسا</option>
-    </select>
-    <button class="sec" id="btnAuto">🔎 ابحث تلقائياً</button>
-    <button class="sec" id="btnProxyOff">إيقاف</button>
-    <span class="small" id="proxyMsg" style="flex-basis:100%"></span>
+    <button class="sec" id="proxyChip" style="display:none" title="البروكسي العام مفعّل لكل الاتصالات — اضغط لفتح إعداداته">🌐 البروكسي مفعّل</button>
   </div>
   <div class="prog"><div id="bar"></div></div>
   <div class="small" id="msg" style="margin-top:6px">&nbsp;</div>
@@ -3235,39 +3722,45 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
         <option value="state">حسب الحالة</option>
         <option value="ping">الأسرع استجابة</option>
         <option value="score">الأعلى تقييماً</option>
+        <option value="rel">الأكثر ثباتاً</option>
         <option value="chs">الأكثر قنوات مطابقة</option>
       </select>
     </label>
     <input type="search" id="q" placeholder="بحث في السيرفر أو المستخدم..." style="flex:1 1 160px;min-width:0">
-    <button class="sec" id="btnReverse">⇅ عكس الترتيب</button>
-    <button class="sec" id="btnDedup">🧹 حذف المكرر (إبقاء الأفضل)</button>
+    <button class="sec" id="btnReverse" title="عكس الترتيب">⇅</button>
     <span style="flex:1"></span>
     <button class="sec" id="btnAdd">➕ إضافة سيرفر</button>
     <button class="sec" id="btnRecheck">🔁 إعادة فحص غير الشغالة</button>
-    <button class="sec" id="btnCopy">📋 نسخ روابط الشغالة</button>
-    <button class="sec" id="btnM3uFile">📃 ملف M3U للشغّالة</button>
+    <span class="mw"><button class="sec" data-menu="mOut">📤 نسخ وتصدير ▾</button><div class="menu mlst" id="mOut">
+      <button class="sec" id="btnCopy">📋 نسخ روابط الشغالة</button>
+      <button class="sec" id="btnM3uFile">📃 ملف M3U للشغّالة</button>
+      <button class="sec" id="btnCsv">⬇️ تصدير إلى إكسل</button>
+      <button class="sec" id="btnIptv">📤 تصدير إلى iptvnator</button>
+      <hr><button class="sec" id="btnSave">💾 حفظ مشروع</button>
+      <button class="sec" id="btnImport">📁 استيراد مشروع</button></div></span>
+    <span class="mw"><button class="sec" data-menu="mCln">🧹 تنظيف ▾</button><div class="menu mlst" id="mCln">
+      <button class="sec" id="btnDedup">🔁 حذف المكرر (إبقاء الأفضل)</button>
+      <button class="sec" id="btnClean">🧽 المنتهية والمتوقفة منذ مدة...</button></div></span>
     <span style="position:relative"><button class="sec" id="btnCols">🧱 الأعمدة</button><div class="menu" id="colmenu"></div></span>
     <button class="sec" id="clrF" title="إزالة كل فلاتر الأعمدة">🧹 مسح فلاتر الأعمدة</button>
-    <button class="sec" id="btnCsv">⬇️ تصدير إلى إكسل</button>
-    <button class="sec" id="btnSave">💾 حفظ مشروع</button>
-    <button class="sec" id="btnImport">📁 استيراد مشروع</button>
-    <button class="sec" id="btnIptv">📤 تصدير إلى iptvnator</button>
     <input type="file" id="proj" accept=".json,application/json" hidden>
   </div>
   <div id="bulk">
     <b>المحدد: <span id="bulkN">0</span></b>
     <button id="bkCheck">🔁 فحص المحدد</button>
-    <button class="sec" id="bkXlsx">⬇️ إكسل</button>
-    <button class="sec" id="bkIptv">📤 iptvnator</button>
-    <button class="sec" id="bkM3u">📃 ملف M3U</button>
-    <button class="sec" id="bkLinks">📋 نسخ الروابط</button>
+    <span class="mw"><button class="sec" data-menu="mBkOut">📤 تصدير ▾</button><div class="menu mlst" id="mBkOut">
+      <button class="sec" id="bkLinks">📋 نسخ الروابط</button>
+      <button class="sec" id="bkM3u">📃 ملف M3U</button>
+      <button class="sec" id="bkXlsx">⬇️ إكسل</button>
+      <button class="sec" id="bkIptv">📤 iptvnator</button></div></span>
+    <span class="mw"><button class="sec" data-menu="mBkTag">🏷️ العلامات ▾</button><div class="menu mlst" id="mBkTag">
+      <button class="sec" id="bkOk" title="علامة يدوية أن بث السيرفر يعمل، ولا يغيّرها الفحص — اضغط مرة أخرى لإلغائها">✅ مؤكد أنه يعمل</button>
+      <hr><button class="sec" id="bkAddAdult">🔞 إضافة علامة</button>
+      <button class="sec" id="bkUnAdult">🔞 إزالة علامة</button>
+      <button class="sec" id="bkAutoAdult" title="إلغاء العلامة اليدوية وإعادة فحص محتوى الكبار تلقائياً">🔞 فحص تلقائي</button>
+      <hr><button class="sec" id="bkVpnOn">🛡️ إضافة VPN</button>
+      <button class="sec" id="bkVpnOff">🛡️ إزالة VPN</button></div></span>
     <button class="sec" id="bkUa">🪪 هوية المشغّل</button>
-    <button class="sec" id="bkAddAdult">🔞 إضافة علامة</button>
-    <button class="sec" id="bkUnAdult">🔞 إزالة علامة</button>
-    <button class="sec" id="bkAutoAdult" title="إلغاء العلامة اليدوية وإعادة فحص محتوى الكبار تلقائياً">🔞 فحص تلقائي</button>
-    <button class="sec" id="bkVpnOn">🛡️ إضافة VPN</button>
-    <button class="sec" id="bkVpnOff">🛡️ إزالة VPN</button>
-    <button class="sec" id="bkOk" title="علامة يدوية أن بث السيرفر يعمل، ولا يغيّرها الفحص — اضغط مرة أخرى لإلغائها">✅ مؤكد أنه يعمل</button>
     <button class="danger" id="bkDel">🗑 حذف المحدد</button>
     <button class="sec" id="bkClear">إلغاء التحديد</button>
   </div>
@@ -3288,7 +3781,7 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
     <div class="mhead">
       <b>▶️ تشغيل ومعاينة</b>
       <select id="pvSrv" title="تبديل السيرفر مع بقاء البحث والقسم" style="max-width:190px"></select>
-      <span class="small ltr" id="pvHost" style="flex:1;overflow:hidden;text-overflow:ellipsis;min-width:60px"></span>
+      <span class="small ltr sec-t" id="pvHost" style="flex:1;overflow:hidden;text-overflow:ellipsis;min-width:60px"></span>
       <button class="sec" id="pvFav" title="إضافة/إزالة من المفضلة">☆</button>
       <button class="sec" id="pvTx" title="تحويل لحظي عبر ffmpeg (للترميزات غير المدعومة)">🎞 تحويل</button>
       <button class="sec" id="pvPip" title="صورة داخل صورة">PiP</button>
@@ -3329,6 +3822,17 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
 </div>
 
 <div class="menu" id="fmenu"></div>
+
+<div class="ov" id="clnm"><div class="modal sm">
+  <div class="mhead"><b>🧽 تنظيف مقترح</b><span style="flex:1"></span><button class="danger" id="clnClose">إغلاق ✕</button></div>
+  <div class="mpad">
+    <div class="row" style="margin-top:0"><label class="opt">اقترح المنتهي منذ <input type="number" id="clnExp" min="0" max="365" value="3" style="width:64px"> أيام أو أكثر</label>
+      <label class="opt">والمتوقف منذ <input type="number" id="clnOff" min="0" max="365" value="3" style="width:64px"> أيام أو أكثر</label></div>
+    <div class="hint">لا يُحذف شيء قبل موافقتك، ويمكن التراجع بعد الحذف. السيرفرات المؤكدة يدوياً لا تُقترح.</div>
+    <div id="clnList" style="max-height:46vh;overflow:auto;margin-top:8px"></div>
+    <div class="row"><button class="danger" id="clnGo">🗑 حذف المحدد</button><span class="small" id="clnN"></span></div>
+  </div>
+</div></div>
 
 <div class="ov" id="bkm"><div class="modal sm">
   <div class="mhead"><b>🕘 استعادة جلسة سابقة</b><span style="flex:1"></span><button class="danger" id="bkmClose">إغلاق ✕</button></div>
@@ -3414,6 +3918,30 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
     <label class="opt"><input type="checkbox" id="sUaAuto"> عند رفض السيرفر للاتصال: جرّب هويات مشغّل أخرى تلقائياً واحفظ الناجحة</label>
     <label class="opt"><input type="checkbox" id="sAdult"> تمييز السيرفرات التي تحتوي محتوى للكبار 🔞 (يفحص أسماء التصنيفات بعد كل فحص)</label>
     <label class="opt"><input type="checkbox" id="sUpd"> التحقق من وجود تحديثات عند التشغيل</label>
+    <div class="row"><label class="opt"><input type="checkbox" id="sNotify"> 🔔 إشعارات: توقف سيرفر كان يعمل، واقتراب انتهاء الاشتراك</label>
+      <label class="opt">قبل الانتهاء بـ <input type="number" id="sNotDays" min="1" max="60" style="width:64px"> أيام</label>
+      <button class="sec" id="sNotTest">تجربة الإشعار</button></div>
+    <div class="hint">تنبيه التوقف يعتمد على «الفحص الدوري» أعلاه، والبرنامج يجب أن يبقى مفتوحاً (يمكن تصغيره).</div>
+    <hr style="border-color:var(--line)">
+    <b id="secProxy">🌐 بروكسي لتجاوز الحجب (اختياري)</b>
+    <div class="hint">يُطبَّق فوراً على كل اتصالات البرنامج، ولا يحتاج زر «حفظ».</div>
+    <div class="row">
+    <input type="text" id="proxy" class="ltr" placeholder="http://user:pass@host:port" style="flex:1 1 180px;min-width:0">
+    <button class="sec" id="btnProxy">تفعيل واختبار</button>
+    <select id="proxyCC" title="الدولة المفضّلة للبروكسي التلقائي">
+      <option value="any">أي دولة</option>
+      <option value="eg">مصر</option>
+      <option value="sa">السعودية</option>
+      <option value="us">أمريكا</option>
+      <option value="gb">بريطانيا</option>
+      <option value="de">ألمانيا</option>
+      <option value="nl">هولندا</option>
+      <option value="fr">فرنسا</option>
+    </select>
+    <button class="sec" id="btnAuto">🔎 ابحث تلقائياً</button>
+    <button class="sec" id="btnProxyOff">إيقاف</button>
+    <span class="small" id="proxyMsg" style="flex-basis:100%"></span>
+    </div>
     <hr style="border-color:var(--line)">
     <div class="srow">
       <div class="fld"><label>المشغّل الخارجي</label><select id="sPlayer"><option value="auto">تلقائي (VLC ثم الافتراضي)</option><option value="vlc">VLC</option><option value="mpv">mpv</option><option value="iina">IINA (ماك)</option><option value="potplayer">PotPlayer (ويندوز)</option><option value="custom">مسار مخصص</option></select></div>
@@ -3456,10 +3984,10 @@ let CAPS = {};
 let UI = {hidden:['conn','msg'], vol:1, favs:{}, recents:{}, resume:{}, lastAuto:0, chTerms:[], chq:''};
 const COLS = [
   ['sel','☑',34,false],['n','#',76,false],['st','الحالة',106,false],['host','السيرفر',170,false],['user','المستخدم',90,true],['pass','كلمة المرور',90,true],
-  ['exp','الانتهاء',96,true],['days','الأيام',88,true],['conn','الاتصالات',80,true],['ping','الاستجابة',90,true],['q','الجودة',88,true],['score','التقييم',78,true],
+  ['exp','الانتهاء',96,true],['days','الأيام',88,true],['conn','الاتصالات',80,true],['ping','الاستجابة',90,true],['q','الجودة',88,true],['rel','الثبات',74,true],['score','التقييم',78,true],
   ['chs','القنوات المطابقة',110,true],['note','وسوم / ملاحظة',90,true],['msg','ملاحظات الفحص',110,true],['name','الاسم في iptvnator',100,true],['acts','',124,false]
 ];
-const COLNAME = {chs:'القنوات المطابقة',user:'المستخدم',pass:'كلمة المرور',exp:'تاريخ الانتهاء',days:'الأيام المتبقية',conn:'الاتصالات',ping:'الاستجابة',q:'جودة البث',score:'التقييم',note:'وسوم / ملاحظة',msg:'ملاحظات الفحص',name:'الاسم في iptvnator'};
+const COLNAME = {chs:'القنوات المطابقة',user:'المستخدم',pass:'كلمة المرور',exp:'تاريخ الانتهاء',days:'الأيام المتبقية',conn:'الاتصالات',ping:'الاستجابة',q:'جودة البث',rel:'نسبة الثبات',score:'التقييم',note:'وسوم / ملاحظة',msg:'ملاحظات الفحص',name:'الاسم في iptvnator'};
 const hasCh = () => rows.some(r => r.chs);
 const shownCols = () => COLS.filter(c => !(c[3] && UI.hidden.includes(c[0])) && !(c[0]==='chs' && !hasCh()));
 
@@ -3516,6 +4044,8 @@ async function api(path, body){
   if(!r.ok) throw new Error('HTTP '+r.status);
   return r.json();
 }
+// قناة تعمل الآن من هذا السيرفر؟ الفحص العميق يفتح اتصالاً ثانياً وقد يقطع المشاهدة
+const watching = r => !!(pv && pv.cur && (pv.started || pv.recovering) && !pv.parked && (!r || pv.r===r || (hostOf(pv.r)===hostOf(r) && pv.r.username===r.username)));
 const proxyOf = r => (r && r.viaProxy && r.proxyUsed) ? r.proxyUsed : '';
 const tnum = n => (n==null||n==='') ? '—' : Number(n).toLocaleString('en-US');
 
@@ -3538,8 +4068,11 @@ function scoreOf(r){
   if(r.channels) s += 5;
   const q = qOf(r);
   if(q==='excellent') s += 15; else if(q==='good' || q==='confirmed') s += 8; else if(q==='none') s -= 30;
+  const rl = relOf(r); if(rl!=null && r.rel.n >= 5) s -= Math.round((100-rl)*0.4);      // المتقطع أقل تقييماً ولو كان يعمل الآن
   return Math.max(0, Math.min(100, s));
 }
+// نسبة الثبات من سجل الفحوص السابقة (تحتاج 3 فحوص على الأقل)
+const relOf = r => { const x = r.rel; return x && x.n >= 3 ? Math.round(x.ok*100/x.n) : null; };
 const QL = {confirmed:['مؤكد ✓','q-conf'], excellent:['ممتازة','q-excellent'], good:['جيدة','q-good'], weak:['ضعيفة','q-weak'], none:['لا بث','q-none'], unknown:['غير محدد','q-unk']};
 function changeBadge(r){
   const p = r.prev; if(!p) return '';
@@ -3593,6 +4126,7 @@ function cellHtml(c, r, i){
       return `<td><span class="b ${q[1]}" title="${esc((q===QL.confirmed ? 'أكّدت يدوياً أن بثه يعمل\n' : '') + (r.deepMsg||''))}">${q[0]}</span>${r.kbps?`<div class="small ltr">${esc(r.kbps)} kbps</div>`:''}</td>`;
     }
     case 'score': { const s = scoreOf(r); return `<td class="score" style="color:${s==null?'var(--mute)':s>=75?'var(--ok)':s>=50?'var(--warn)':'var(--bad)'}">${s==null?'—':s}</td>`; }
+    case 'rel': { const p = relOf(r), x = r.rel || {n:0}; return `<td class="score" style="color:${p==null?'var(--mute)':p>=95?'var(--ok)':p>=80?'var(--warn)':'var(--bad)'}" title="${p==null ? 'تظهر النسبة بعد 3 فحوص متباعدة — لديه '+esc(x.n) : 'وُجد يعمل في '+esc(x.ok)+' من آخر '+esc(x.n)+' فحصاً'}">${p==null?'—':p+'%'}</td>`; }
     case 'chs': {
       const x = r.chs; if(!x) return '<td class="small">—</td>';
       if(x.busy) return '<td class="small">⏳ جاري البحث</td>';
@@ -3610,11 +4144,60 @@ function cellHtml(c, r, i){
   }
   return '<td></td>';
 }
+const rowClass = r => { const di = dupInfo[r.id]; return `${r.id===curRow?'currow':''} ${r.sel?'selrow':''} ${di&&di.best?'bestrow':''} ${r.viaProxy?'viarow':''} ${r.chs&&r.chs.count>0?'chrow':''}`; };
 function rowHtml(r, i){
-  const di = dupInfo[r.id];
   const cols = shownCols();
-  return `<tr data-id="${r.id}" draggable="true" class="${r.id===curRow?'currow':''} ${r.sel?'selrow':''} ${di&&di.best?'bestrow':''} ${r.viaProxy?'viarow':''} ${r.chs&&r.chs.count>0?'chrow':''}">${cols.map(c => cellHtml(c[0], r, i)).join('')}</tr>`;
+  return `<tr data-id="${r.id}" draggable="true" class="${rowClass(r)}">${cols.map(c => cellHtml(c[0], r, i)).join('')}</tr>`;
 }
+// يرسم الجزء الظاهر فقط ويزيد عند التمرير، ولا يلمس الصفوف التي لم تتغير
+const PAGE = 80; let drawN = PAGE, drawList = [];
+function drawRows(list, group){
+  const tb = $('#tb'), old = new Map(), want = [];
+  for(const tr of tb.children){ if(tr._k) old.set(tr._k, tr); }
+  drawList = list;
+  const n = Math.min(list.length, drawN), cols = shownCols().length; let last = null;
+  const cnt = {}; if(group) list.forEach(r => { const g = keyHost(r.host); cnt[g] = (cnt[g]||0)+1; });
+  for(let i=0;i<n;i++){
+    const r = list[i];
+    if(group){
+      const g = keyHost(r.host);
+      if(g !== last){ last = g;
+        want.push(['g'+g, `<tr class="grph" data-g="${esc(g)}"><td colspan="${cols}"><b class="ltr">🔁 ${esc(g.replace(/^https?:\/\//,''))}</b> <span class="small">(${cnt[g]} حسابات)</span>
+          <button class="sec" data-gact="best">⭐ أبقِ الأفضل فقط</button><button class="sec" data-gact="sel">☑ أبقِ المحدد فقط</button><button class="sec" data-gact="check">🔁 افحص المجموعة</button></td></tr>`, null]);
+      }
+    }
+    want.push(['r'+r.id, rowHtml(r, i), r]);
+  }
+  const fresh = want.filter(([k,h]) => { const t = old.get(k); return !t || t._h !== h; });
+  if(fresh.length){
+    const box = document.createElement('tbody'); box.innerHTML = fresh.map(x => x[1]).join('');
+    const made = [...box.children]; fresh.forEach((x,i) => { made[i]._k = x[0]; made[i]._h = x[1]; x[3] = made[i]; });
+  }
+  let cur = tb.firstElementChild;
+  for(const w of want){
+    let tr = w[3];
+    if(!tr){
+      tr = old.get(w[0]);
+      if(w[2]){                                               // صف لم يتغير: أعد ما قد يكون المستخدم بدّله دون حفظ
+        const cb = tr.querySelector('.rsel'); if(cb && cb.checked !== !!w[2].sel) cb.checked = !!w[2].sel;
+        tr.className = rowClass(w[2]);
+        tr.querySelectorAll('input[type=text]').forEach(x => { if(x.value !== x.defaultValue && x !== document.activeElement) x.value = x.defaultValue; });
+      }
+    } else { const o = old.get(w[0]); if(o){ if(o === cur) cur = cur.nextElementSibling; o.remove(); } }
+    if(tr === cur) cur = cur.nextElementSibling; else tb.insertBefore(tr, cur);
+  }
+  while(cur){ const nx = cur.nextElementSibling; cur.remove(); cur = nx; }
+}
+function needRow(id){                                         // تأكد أن صف السيرفر مرسوم قبل الانتقال إليه
+  const i = drawList.findIndex(r => r.id===id);
+  if(i >= drawN){ drawN = i + PAGE; drawRows(drawList, filter==='dups'); }
+}
+function growTable(){
+  const tw = $('.tw'); if(!tw || drawN >= drawList.length || dragId != null) return;
+  const inner = tw.scrollHeight > tw.clientHeight + 2;
+  if(inner ? tw.scrollTop + tw.clientHeight > tw.scrollHeight - 900 : tw.getBoundingClientRect().bottom < window.innerHeight + 900){ drawN += PAGE; drawRows(drawList, filter==='dups'); }
+}
+$('.tw').addEventListener('scroll', growTable, {passive:true}); window.addEventListener('scroll', growTable, {passive:true});
 function renderHead(){
   const cols = shownCols();
   // كل الأعمدة تُوزَّع على عرض الشاشة بالضبط — بلا تمرير أفقي
@@ -3651,6 +4234,7 @@ const FCOL = {
   ping: r => r.ping_ms==null ? '—' : r.ping_ms<400 ? 'أقل من 400 ms' : r.ping_ms<1000 ? '400–1000 ms' : r.ping_ms<3000 ? '1–3 ث' : 'أكثر من 3 ث',
   q: r => (QL[qOf(r)]||['—'])[0],
   score: r => { const v = scoreOf(r); return v==null ? '—' : v>=75 ? '75–100' : v>=50 ? '50–74' : 'أقل من 50'; },
+  rel: r => { const p = relOf(r); return p==null ? '— لم يكتمل' : p>=95 ? '95–100%' : p>=80 ? '80–94%' : p>=50 ? '50–79%' : 'أقل من 50%'; },
   note: r => (r.note||'').trim() || '— بدون',
   chs: r => !r.chs ? '—' : r.chs.error ? 'تعذّر' : r.chs.count>0 ? (r.chs.verified && r.chs.verified.ok ? 'يحتوي ✅ يبث' : 'يحتوي') : 'لا يحتوي',
   name: r => (r.title || defaultName(r.host)) || '—',
@@ -3664,7 +4248,7 @@ function openFMenu(col, btn){
   const cur = (UI.colf||{})[col];
   (cur||[]).forEach(v => { if(!cnt.has(v)) cnt.set(v, 0); });
   const vals = [...cnt.keys()].sort((a,b) => String(a).localeCompare(String(b), 'ar', {numeric:true}));
-  const m = $('#fmenu');
+  const m = $('#fmenu'); m.classList.toggle('pblur', col==='user' || col==='pass');
   m.innerHTML = `<input type="search" id="fmQ" placeholder="بحث في القيم...">
     <label><input type="checkbox" id="fmAll"> <span><b>تحديد الكل</b></span></label>
     <div class="fl">${vals.map(v => `<label><input type="checkbox" class="fmv" value="${esc(v)}" ${!cur||cur.includes(v)?'checked':''}> <span title="${esc(v)}">${esc(v)}</span><em>${cnt.get(v)}</em></label>`).join('')}</div>
@@ -3724,6 +4308,7 @@ function sortList(list){
   else if(s==='state') list.sort((a,b)=>(ORDER[a.state]??9)-(ORDER[b.state]??9));
   else if(s==='ping') list.sort((a,b)=>(a.ping_ms??1e9)-(b.ping_ms??1e9));
   else if(s==='score') list.sort((a,b)=>(scoreOf(b)??-1)-(scoreOf(a)??-1));
+  else if(s==='rel') list.sort((a,b)=>((relOf(b)??-1)-(relOf(a)??-1)) || (((b.rel||{}).n||0)-((a.rel||{}).n||0)));
   else if(s==='chs') list.sort((a,b)=>((b.chs&&b.chs.count)||0)-((a.chs&&a.chs.count)||0));
   return list;
 }
@@ -3740,24 +4325,14 @@ function renderStats(){
   const n = selected().length;
   $('#bulk').classList.toggle('on', n>0); $('#bulkN').textContent = n;
 }
+let renderKey = '', dragId = null;
 let curRow = null;   // السيرفر الذي يجري تحريكه — يبقى مميزاً ويتبعه العرض
 function render(){
   computeDup();
   renderHead();
   const list = visible();
-  if(filter === 'dups'){                                   // عناوين المجموعات مع أزرار الاختيار السريع
-    const n = shownCols().length; let last = null, html = '';
-    list.forEach((r,i) => {
-      const g = keyHost(r.host);
-      if(g !== last){
-        last = g; const cnt = list.filter(x => keyHost(x.host)===g).length;
-        html += `<tr class="grph" data-g="${esc(g)}"><td colspan="${n}"><b class="ltr">🔁 ${esc(g.replace(/^https?:\/\//,''))}</b> <span class="small">(${cnt} حسابات)</span>
-          <button class="sec" data-gact="best">⭐ أبقِ الأفضل فقط</button><button class="sec" data-gact="sel">☑ أبقِ المحدد فقط</button><button class="sec" data-gact="check">🔁 افحص المجموعة</button></td></tr>`;
-      }
-      html += rowHtml(r, i);
-    });
-    $('#tb').innerHTML = html;
-  } else $('#tb').innerHTML = list.map(rowHtml).join('');
+  if(renderKey !== filter+'|'+$('#sort').value+'|'+$('#q').value){ renderKey = filter+'|'+$('#sort').value+'|'+$('#q').value; drawN = PAGE; }
+  drawRows(list, filter === 'dups');
   const sa = $('#selAll'); if(sa){ sa.checked = list.length>0 && list.every(r=>r.sel); }
   $('#empty').style.display = rows.length ? (list.length ? 'none' : 'block') : 'block';
   if(rows.length && !list.length) $('#empty').textContent = 'لا توجد نتائج مطابقة للتصفية الحالية.';
@@ -3780,7 +4355,7 @@ function flush(){
       const r = rows.find(x => x.id===id), tr = $('#tb').querySelector(`tr[data-id="${id}"]`);
       if(tr && tr.contains(ae)){ left = true; return; }
       dirty.delete(id);
-      if(r && tr && idx[id]!=null){ const t = document.createElement('tbody'); t.innerHTML = rowHtml(r, idx[id]); tr.replaceWith(t.firstElementChild); }
+      if(r && tr && idx[id]!=null){ const h = rowHtml(r, idx[id]); if(tr._h !== h){ const t = document.createElement('tbody'); t.innerHTML = h; const nt = t.firstElementChild; nt._k = 'r'+id; nt._h = h; tr.replaceWith(nt); } }
     });
     renderStats(); saveSoon();
     if(left) setTimeout(scheduleRender, 800);
@@ -3889,6 +4464,7 @@ async function adultOne(r, timeout){
   }catch(e){}
 }
 async function deepOne(r, timeout){
+  if(watching(r)){ r.deepMsg = 'أُجّل الفحص العميق — تشاهد هذا السيرفر الآن'; return; }
   r.deepBusy = true; touch(r);
   try{
     const d = await api('/api/deep', {host:hostOf(r), username:r.username, password:r.password, timeout:timeout||15, proxy:proxyOf(r), ua:r.ua||''});
@@ -3898,8 +4474,9 @@ async function deepOne(r, timeout){
   r.deepBusy = false;
 }
 
-async function runChecks(list){
+async function runChecks(list, opt){
   if(running || !list.length) return;
+  opt = opt || {}; const before = new Map(list.map(r => [r.id, grp(r.state)]));
   running = true; stop = false; setBtns();
   const conc = Math.max(1, Math.min(50, +$('#conc').value || 8));
   const timeout = Math.max(3, Math.min(120, +$('#tmo').value || 15));
@@ -3929,6 +4506,7 @@ async function runChecks(list){
   if(redo.length) await retryViaProxy(redo);
   running = false; setBtns();
   render();
+  if(!stop && !opt.quiet) afterCheck(list, before, !!opt.auto).catch(()=>{});
 }
 
 async function retryViaProxy(failed){
@@ -4079,7 +4657,7 @@ $('#bkClear').onclick = () => { rows.forEach(r => r.sel=false); render(); };
 
 // ---------------- حفظ/استيراد المشروع ----------------
 const PROJ_FIELDS = ['host','username','password','type','portal','mac','isFull','m3uurl','rawM3u','m3uKind','title','userState','portalType','exportedId','autoRefresh','state','status','exp_ts','exp_date','days_left',
-  'unlimited','active_cons','max_cons','trial','created','channels','ping_ms','server_tz','message','m3u','viaProxy','proxyUsed','note','quality','kbps','deepMsg','ua','adult','hiddenCats','vpnMark','qOk'];
+  'unlimited','active_cons','max_cons','trial','created','channels','ping_ms','server_tz','message','m3u','viaProxy','proxyUsed','note','quality','kbps','deepMsg','ua','adult','hiddenCats','vpnMark','qOk','rel'];
 // كل قيمة قادمة من ملف تُحوَّل إلى نوعها الصحيح قبل عرضها — ملف من شخص آخر لا يستطيع إدخال كود
 const NUM_F = ['exp_ts','days_left','active_cons','max_cons','channels','ping_ms','kbps','ttfb'], BOOL_F = ['unlimited','viaProxy','isFull','autoRefresh','qOk'];
 const toNum = v => { const n = (typeof v==='string' && v.trim()!=='') ? Number(v) : v; return (typeof n==='number' && isFinite(n)) ? n : null; };
@@ -4096,6 +4674,7 @@ function cleanRow(a, strict){
     else if(k==='quality') o[k] = Object.hasOwn(QL, v) ? v : '';
     else if(k==='type' || k==='portalType') o[k] = ['xtream','stalker','m3u'].includes(v) ? v : 'xtream';
     else if(k==='adult'){ if(isObj(v)){ o[k] = {adult:v.adult===true, hits:strList(v.hits)}; if(v.manual===true) o[k].manual = true; } }
+    else if(k==='rel'){ if(isObj(v) && toNum(v.n)!=null && toNum(v.ok)!=null) o[k] = {n:toNum(v.n), ok:toNum(v.ok), since:toNum(v.since)}; }
     else if(k==='hiddenCats'){ if(isObj(v)) o[k] = {live:strList(v.live), vod:strList(v.vod), series:strList(v.series)}; }
     else if(k==='userState'){ if(isObj(v)){ const u = Object.assign({}, v); ['hiddenCategories','hiddenGroupTitles','favorites','recentlyViewed'].forEach(x => { if(x in u && !Array.isArray(u[x])) delete u[x]; }); o[k] = u; } else o[k] = null; }
     else if(PROJ_FIELDS.includes(k)) o[k] = v===null ? null : (typeof v==='string' ? v : (typeof v==='number' || typeof v==='boolean') ? String(v) : '');
@@ -4380,13 +4959,15 @@ $('#stats').onclick = e => { const s = e.target.closest('.stat'); if(s){ filter 
 
 // ---------------- البروكسي ----------------
 try{ $('#proxy').value = window.__PROXY__ || ''; }catch(e){}
+const proxyChip = () => { $('#proxyChip').style.display = window.__PROXY__ ? '' : 'none'; };
 if(window.__PROXY__) $('#proxyMsg').textContent = 'البروكسي مُفعّل عند بدء التشغيل.';
+proxyChip();
 async function setProxy(url){
   $('#btnProxy').disabled = true;
   $('#proxyMsg').textContent = url ? 'جاري تطبيق البروكسي واختباره...' : 'جاري إيقاف البروكسي...';
   try{
     const r = await api('/api/proxy', {url});
-    if(r.ok){
+    if(r.ok){ window.__PROXY__ = url; proxyChip();
       if(!url) $('#proxyMsg').textContent = '✅ تم إيقاف البروكسي — الاتصال مباشر.';
       else $('#proxyMsg').textContent = '✅ البروكسي يعمل' + (r.ip ? ' — عنوانك الظاهر: ' + r.ip : ' (مُفعّل، لكن تعذّر جلب العنوان للتأكد)');
     } else $('#proxyMsg').textContent = '⚠️ ' + (r.reason || 'تعذّر تطبيق البروكسي');
@@ -4401,7 +4982,7 @@ $('#btnAuto').onclick = async () => {
   try{
     const r = await api('/api/autoproxy', {country: $('#proxyCC').value});
     if(r.ok){
-      $('#proxy').value = r.proxy;
+      $('#proxy').value = r.proxy; window.__PROXY__ = r.proxy; proxyChip();
       $('#proxyMsg').textContent = `✅ تم العثور على بروكسي يعمل: ${r.proxy}` +
         (r.country ? ` — الدولة: ${r.country}` : '') + (r.ip ? ` — عنوانك الظاهر: ${r.ip}` : '');
     } else $('#proxyMsg').textContent = '⚠️ ' + (r.reason || 'لم أعثر على بروكسي');
@@ -4468,11 +5049,11 @@ function pvStop(keepTimers){
   if(pv){ if(pv.player){ try{pv.player.destroy();}catch(e){} pv.player=null; } if(pv.hls){ try{pv.hls.destroy();}catch(e){} pv.hls=null; } }
   try{ v.pause(); v.removeAttribute('src'); v.load(); }catch(e){}
   Object.values(pvTimers).forEach(clearTimeout); Object.values(pvTimers).forEach(clearInterval); pvTimers = {};
-  v.onerror = v.onplaying = v.onloadedmetadata = v.ontimeupdate = v.onended = v.onstalled = null;
+  v.onerror = v.onplaying = v.onloadedmetadata = v.ontimeupdate = v.onended = v.onstalled = v.onpause = v.onplay = null; try{ v.playbackRate = 1; }catch(e){}
 }
 function pvClose(){
   try{ if(document.fullscreenElement) document.exitFullscreen(); }catch(e){}
-  pvStop(); $('#ov').classList.remove('on'); pv = null; $('#pvStats').classList.remove('on'); saveSoon();
+  pvStop(); keepAwake(false); $('#ov').classList.remove('on'); pv = null; $('#pvStats').classList.remove('on'); saveSoon();
 }
 
 // ---- بيانات القوائم ----
@@ -4710,7 +5291,7 @@ async function playItem(it, opts){
   if(!pv) return;
   opts = opts || {};
   pvStop();
-  pv.cur = it; pv.tries = 0; pv.att = 0; pv.started = false; pv.txTried = false; pv.forceTx = !!opts.tx; pv.noDirect = false; pv.curIdx = pv.list.findIndex(e => e.it===it);
+  pv.cur = it; pv.tries = 0; pv.att = 0; pv.started = false; pv.played = 0; pv.badAt = 0; pv.hadStall = false; pv.again = false; pv.decErr = 0; pv.resumeAt = 0; pv.base = 0; pv.recovering = false; pv.txTried = false; pv.forceTx = !!opts.tx; pv.noDirect = false; pv.curIdx = pv.list.findIndex(e => e.it===it);
   addRecent(it); drawVirtual(); updateFavBtn(); loadExtra(it);
   startAttempt(it);
 }
@@ -4736,16 +5317,48 @@ async function loadExtra(it){
   }catch(e){}
 }
 function isHlsUrl(it, att){ return att.ext==='m3u8' || (pv.type==='m3u' && /\.m3u8?(\?|$)/i.test(it.ou||'')); }
+// رابط فيلم داخل قائمة M3U (ليس بثاً حياً)
+const isLiveItem = it => kindOf(it)==='live' && !(pv.type==='m3u' && /\/(movie|series)\/|\.(mp4|mkv|avi|mov|m4v|webm|mpe?g|wmv)(\?|$)/i.test(it.ou||''));
+function bufAhead(v){
+  try{ const t = v.currentTime, b = v.buffered; for(let i=0;i<b.length;i++) if(b.start(i) <= t+0.15 && b.end(i) > t) return b.end(i)-t; }catch(e){}
+  return 0;
+}
+// تجمّدت الصورة رغم وصول البيانات: تجاوز الفجوة
+function nudge(v){
+  try{
+    const t = v.currentTime, b = v.buffered;
+    for(let i=0;i<b.length;i++) if(b.start(i) > t && b.start(i)-t < 15){ v.currentTime = b.start(i)+0.05; return; }
+    if(bufAhead(v) > 0.6) v.currentTime = t+0.2;
+  }catch(e){}
+}
+let wakeLk = null;
+async function keepAwake(on){          // لا تطفأ الشاشة أثناء المشاهدة
+  try{
+    if(on){ if(!wakeLk && navigator.wakeLock){ wakeLk = await navigator.wakeLock.request('screen'); wakeLk.addEventListener('release', () => { wakeLk = null; }); } }
+    else if(wakeLk){ const w = wakeLk; wakeLk = null; await w.release(); }
+  }catch(e){}
+}
 async function startAttempt(it){
   if(!pv || pv.cur!==it) return;
-  const v = $('#pvVideo'), live = kindOf(it)==='live';
+  const v = $('#pvVideo'), live = isLiveItem(it);
   const atts = attemptsOf(it), att = atts[Math.min(pv.att, atts.length-1)];
-  const url = surl(it, att.ext);
+  const url = surl(it, att.ext) + (pv.again || pv.played ? '&rs=1' : '');      // rs: كان يعمل قبل قليل — اصبر على رفض مؤقت
+  pv.recovering = false; pv.parked = false; pv.started = false;
   v.volume = UI.vol ?? 1;
-  v.onplaying = () => { pv.started = true; pv.tries = 0; clearTimeout(pvTimers.start); pvMsg('يعمل: '+(it.name||'')); };
+  v.onplaying = () => { pv.started = true; clearTimeout(pvTimers.start); clearTimeout(pvTimers.park); keepAwake(true); pvMsg('يعمل: '+(it.name||'')); };
   v.onerror = () => {
-    if(pv && pv.mode==='vod-direct' && !pv.started){ pv.noDirect = true; pvStop(); return startAttempt(it); }   // فشل المباشر — عبر الوسيط
+    if(!pv || pv.cur!==it || pv.recovering) return;
+    if(pv.played < 3 && pv.mode==='vod-direct'){                       // فشل المباشر — عبر الوسيط (ومن نفس الموضع إن كان قد بدأ)
+      const was = pv.started; pv.noDirect = true; if(was){ pv.resumeAt = v.currentTime; pv.again = true; }
+      pvStop(); if(!was) return startAttempt(it);
+      pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, 800); return;
+    }
     const c = v.error && v.error.code;
+    if(pv.played >= 3){                                     // كان يعمل: استكمل من نفس الموضع ولا تعتبرها مشكلة ترميز
+      if(c===3) pv.decErr++;
+      if(pv.decErr >= 4 && !pv.txTried && !pv.forceTx && CAPS.ffmpeg) return onDecodeFail(it, att, url);
+      return onFail(it, 'error'+(c||''));
+    }
     if((c===3 || c===4) && !live && !pv.started && !pv.forceTx){          // قبل اعتبارها مشكلة ترميز: هل رفض السيرفر الملف أصلاً؟
       fetch(url+'&probe=1').then(r => r.json()).then(d => {
         if(!pv || pv.cur!==it) return;
@@ -4755,13 +5368,44 @@ async function startAttempt(it){
       return;
     }
     if(c===3 || c===4) onDecodeFail(it, att, url); else onFail(it, 'error'); };
-  v.onended = () => { if(live) onFail(it, 'ended'); };
-  v.onloadedmetadata = () => { if(!live) resumeTo(it); };
-  v.ontimeupdate = () => { if(!live) saveResume(it); };
-  clearInterval(pvTimers.watch); let lastT = -1, still = 0;
-  pvTimers.watch = setInterval(() => {                       // مراقبة التجمّد
+  v.onended = () => {
     if(!pv || pv.cur!==it) return;
-    if(!v.paused && pv.started){ if(Math.abs(v.currentTime-lastT)<0.01) still++; else still = 0; lastT = v.currentTime; if(live && still>=12){ still = 0; onFail(it, 'stall'); } }
+    const d = v.duration, done = isFinite(d) && d > 0 && v.currentTime >= d-30;
+    if(live ? !(pv.mode==='hls' && done) : (isFinite(d) && !done)) onFail(it, 'ended'); else keepAwake(false);
+  };
+  v.onloadedmetadata = () => {
+    if(live || pv.forceTx) return;
+    if(pv.resumeAt > 1){ const p = pv.resumeAt; pv.resumeAt = 0; try{ v.currentTime = p; }catch(e){} } else if(!pv.played) resumeTo(it);
+  };
+  v.ontimeupdate = () => { if(!live) saveResume(it); };
+  v.onpause = () => {                                       // إيقاف مؤقت طويل للبث الحي: حرر الاتصال، ثم عُد للبث عند الضغط على تشغيل
+    clearTimeout(pvTimers.park); if(!live || v.ended) return;
+    pvTimers.park = setTimeout(() => {
+      if(!pv || pv.cur!==it || !v.paused || !pv.started || pv.recovering) return;
+      pvStop(); pv.parked = true; keepAwake(false); pvMsg('إيقاف مؤقت — اضغط ▶ للعودة إلى البث.');
+      v.onplay = () => { if(pv && pv.cur===it && pv.parked){ v.onplay = null; startAttempt(it); } };
+    }, 60000);
+  };
+  clearInterval(pvTimers.watch); let lastT = -1, still = 0, told = false, nudged = 0;
+  pvTimers.watch = setInterval(() => {                       // مراقبة التجمّد
+    if(!pv || pv.cur!==it || !pv.started || pv.recovering) return;
+    if(v.paused){ lastT = v.currentTime; still = 0; return; }
+    const ahead = bufAhead(v);
+    if(Math.abs(v.currentTime-lastT) >= (nudged ? 0.6 : 0.01)){
+      lastT = v.currentTime; still = 0; nudged = 0; pv.played++; pv.runOk = (pv.runOk||0)+1;
+      if(pv.runOk >= 20){ pv.tries = 0; pv.badAt = 0; if(pv.runOk % 300 === 0) pv.decErr = 0; }
+      if(told){ told = false; pvMsg('يعمل: '+(it.name||'')); }
+      if(live && pv.mode!=='hls'){                          // مخزون صغير: إبطاء غير ملحوظ حتى يتكوّن مخزون يغطي أي انقطاع
+        const top = pv.hadStall ? 8 : 3, want = v.playbackRate < 1 ? (ahead > top ? 1 : 0.96) : (ahead < top*0.55 ? 0.96 : 1);
+        if(Math.abs(v.playbackRate-want) > 0.001) v.playbackRate = want;
+      }
+      return;
+    }
+    still++; pv.runOk = 0; if(still > 1) pv.hadStall = true;
+    if((pv.mode==='mpegts' || /^transcode/.test(pv.mode) || pv.mode==='hls') && (ahead > 0.6 || v.buffered.length > 1) && still % 3 === 0 && nudged < 4){ nudged++; nudge(v); lastT = v.currentTime; }
+    if(still === 3 && ahead < 0.6){ told = true; pvMsg('⏳ السيرفر توقف عن الإرسال — جاري إعادة الوصل تلقائياً...'); }
+    const lim = ahead > 1 ? 16 : pv.mode==='vod-direct' ? (v.seeking ? 15 : 8) : pv.mode==='hls' ? 40 : live ? 45 : 65;
+    if(still >= lim){ still = 0; onFail(it, 'stall'); }
   }, 1000);
   clearTimeout(pvTimers.start);
   const direct = !live && pv.type==='xtream' && !proxyOf(pv.r) && !pv.r.ua && !pv.noDirect && !pv.forceTx;
@@ -4773,66 +5417,108 @@ async function startAttempt(it){
     onFail(it, 'timeout');
   };
   pvTimers.start = setTimeout(onTimeout, direct ? 9000 : 25000);
-  pvMsg((pv.tries ? `إعادة الاتصال (${pv.tries}/3): ` : 'جاري التشغيل: ') + (it.name||''));
+  if(!pv.played) pvMsg('جاري التشغيل: ' + (it.name||''));
   try{
     if(pv.forceTx){ await playTranscode(it, url); return; }
-    if(isHlsUrl(it, att)) { pv.mode='hls'; await playHls(v, url); }
-    else if(live && (att.ext==='ts' || pv.type==='stalker' || pv.type==='m3u')){ pv.mode='mpegts'; await playTs(v, url, true, it); }
+    if(isHlsUrl(it, att)) { pv.mode='hls'; await playHls(v, url, it); }
+    else if(live && (att.ext==='ts' || pv.type==='stalker' || pv.type==='m3u')){ pv.mode='mpegts'; await playTs(v, url+'&live=1', true, it); }
     else if(!live && pv.type==='xtream' && !proxyOf(pv.r) && !pv.r.ua && !pv.noDirect){   // الأفلام: مباشرة من السيرفر (أسرع)
       pv.mode='vod-direct'; v.src = directUrl(it); try{ await v.play(); }catch(e){}
     }
     else { pv.mode='direct'; v.src = url; try{ await v.play(); }catch(e){} }
-  }catch(e){ pvMsg((e.message||'تعذّر التشغيل')+' — جرّب «فتح خارجياً».'); }
+  }catch(e){ if(pv && pv.cur===it){ if(pv.played) onFail(it, 'lib'); else pvMsg((e.message||'تعذّر التشغيل')+' — جرّب «فتح خارجياً».'); } }
 }
 async function playTs(v, url, live, it){
   await ensureMpegts();
   if(!(window.mpegts && mpegts.isSupported())){ v.src = url; try{ await v.play(); }catch(e){} return; }
-  pv.player = mpegts.createPlayer({type:'mpegts', isLive:live, url}, {enableWorker:false, enableStashBuffer:true, stashInitialSize:384, liveBufferLatencyChasing:false, autoCleanupSourceBuffer:true});
-  pv.player.attachMediaElement(v); pv.player.load();
-  pv.player.on(mpegts.Events.ERROR, (type, detail, info) => {
-    if(!pv || pv.cur!==it) return;
-    if(type==='MediaError' && !pv.started) onDecodeFail(it, {}, url); else onFail(it, pv.started ? 'stall' : 'net:'+(detail||''));
+  if(!pv || pv.cur!==it) return;
+  const me = pv.player = mpegts.createPlayer({type:'mpegts', isLive:live, url}, {enableWorker:false, enableStashBuffer:true, stashInitialSize:384, liveBufferLatencyChasing:false,
+    autoCleanupSourceBuffer:true, autoCleanupMaxBackwardDuration:40, autoCleanupMinBackwardDuration:20});   // ذاكرة أقل: القنوات عالية الجودة كانت تملأ ذاكرة المشغّل
+  me.attachMediaElement(v); me.load();
+  me.on(mpegts.Events.ERROR, (type, detail, info) => {
+    if(!pv || pv.cur!==it || pv.player!==me) return;
+    if(type==='MediaError' && pv.played < 3) onDecodeFail(it, {}, url.replace(/&live=1$/, '')); else onFail(it, pv.played ? 'stall' : 'net:'+(detail||''));
   });
   try{ v.playbackRate = 1.0; await v.play(); }catch(e){}
 }
-async function playHls(v, url){
+async function playHls(v, url, it){
   await ensureHls();
+  if(!pv || pv.cur!==it) return;
   if(window.Hls && Hls.isSupported()){
-    pv.hls = new Hls({maxBufferLength:20});
-    pv.hls.on(Hls.Events.ERROR, (ev, d) => { if(d && d.fatal && pv && pv.cur){ if(d.type===Hls.ErrorTypes.MEDIA_ERROR) { try{ pv.hls.recoverMediaError(); }catch(e){ onDecodeFail(pv.cur,{},url); } } else onFail(pv.cur, 'hls:'+(d.details||'')); } });
-    pv.hls.loadSource(url); pv.hls.attachMedia(v);
+    const h = pv.hls = new Hls({maxBufferLength:40, maxMaxBufferLength:90, backBufferLength:30, manifestLoadingMaxRetry:3, levelLoadingMaxRetry:12, fragLoadingMaxRetry:6,
+      levelLoadingRetryDelay:1000, fragLoadingRetryDelay:800, levelLoadingMaxRetryTimeout:6000, fragLoadingMaxRetryTimeout:5000});
+    let net = 0, med = 0;
+    h.on(Hls.Events.FRAG_BUFFERED, () => { net = 0; });
+    h.on(Hls.Events.ERROR, (ev, d) => {
+      if(!d || !d.fatal || !pv || pv.cur!==it || pv.hls!==h) return;
+      if(d.type===Hls.ErrorTypes.MEDIA_ERROR){
+        if(++med <= 3){ try{ h.recoverMediaError(); v.play().catch(()=>{}); return; }catch(e){} }
+        return pv.played >= 3 ? onFail(it, 'hls:'+(d.details||'')) : onDecodeFail(it, {}, url);
+      }
+      if(pv.played && d.type===Hls.ErrorTypes.NETWORK_ERROR && ++net <= 8){         // تعثّر لحظي في الشبكة: أكمل دون إعادة تشغيل
+        pvTimers.hls = setTimeout(() => { if(pv && pv.hls===h){ try{ h.startLoad(); }catch(e){} } }, Math.min(6000, 800*net)); return;
+      }
+      onFail(it, 'hls:'+(d.details||''));
+    });
+    h.loadSource(url); h.attachMedia(v);
   } else v.src = url;
   try{ await v.play(); }catch(e){}
 }
 async function playTranscode(it, url){
-  const v = $('#pvVideo'), live = kindOf(it)==='live';
-  pvMsg('تحليل البث لاختيار طريقة التحويل...');
-  let mode = 'full';
-  try{ const c = await api('/api/codec', {src:url}); if(c.ok){ pv.codec = c; if(c.video==='h264') mode = 'audio'; } else if(c.reason){ if(/ffprobe/.test(c.reason)===false) {} } }catch(e){}
-  if(!pv || pv.cur!==it) return;
+  const v = $('#pvVideo'), live = isLiveItem(it);
+  if(!pv.played) pvMsg('تحليل البث لاختيار طريقة التحويل...');
+  if(!pv.txMode || pv.txFor!==it){
+    let mode = 'full';
+    try{ const c = await api('/api/codec', {src:url}); if(c.ok){ pv.codec = c; if(c.video==='h264') mode = 'audio'; } }catch(e){}
+    if(!pv || pv.cur!==it) return;
+    pv.txMode = mode; pv.txFor = it;
+    if(live) await new Promise(r => setTimeout(r, 800));    // دع السيرفر يغلق اتصال التحليل أولاً
+    if(!pv || pv.cur!==it) return;
+  }
+  const mode = pv.txMode;
   pv.mode = 'transcode-'+mode; pv.txTried = true;
-  const turl = `/transcode?t=${window.__TOKEN__}&s=${pv.sid}&mode=${mode}&fmt=${live?'ts':'mp4'}&src=${encodeURIComponent(url)}`;
-  pvMsg((mode==='audio' ? 'تحويل الصوت فقط (الفيديو كما هو)' : 'تحويل الفيديو والصوت (قد يستهلك المعالج)') + ' عبر ffmpeg...');
+  if(!live){ pv.base = Math.floor(pv.resumeAt || UI.resume[sk()+'|'+itemKey(it)] || 0); if(pv.base < 10) pv.base = 0; pv.resumeAt = 0; }
+  const src = live && !isHlsUrl(it, attemptsOf(it)[Math.min(pv.att, attemptsOf(it).length-1)]) ? url+'&live=1' : url;
+  const turl = `/transcode?t=${window.__TOKEN__}&s=${pv.sid}&mode=${mode}&fmt=${live?'ts':'mp4'}${!live && pv.base ? '&ss='+pv.base : ''}&src=${encodeURIComponent(src)}`;
+  if(!pv.played) pvMsg((mode==='audio' ? 'تحويل الصوت فقط (الفيديو كما هو)' : 'تحويل الفيديو والصوت (قد يستهلك المعالج)') + ' عبر ffmpeg...');
   if(live) await playTs(v, turl, true, it); else { v.src = turl; try{ await v.play(); }catch(e){} }
 }
 async function onDecodeFail(it, att, url){
   if(!pv || pv.cur!==it || pv.txTried) { if(pv && pv.cur===it) pvMsg('الترميز غير مدعوم داخل الأداة — استخدم «فتح خارجياً».'); return; }
   if(!CAPS.ffmpeg){ pvMsg('الترميز غير مدعوم (HEVC/AC3...). ثبّت ffmpeg لتفعيل التحويل اللحظي، أو استخدم «فتح خارجياً».'); return; }
+  if(!isLiveItem(it)) pv.resumeAt = $('#pvVideo').currentTime || pv.resumeAt;
   pv.txTried = true; pv.forceTx = true; pvStop(); pvMsg('صيغة غير مدعومة — جاري التحويل عبر ffmpeg...');
   pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, 1200);
+}
+// انقطع ما كان يعمل: استمر في المحاولة، والفيلم يكمل من الدقيقة نفسها
+function recoverPlay(it, why){
+  const v = $('#pvVideo'), live = isLiveItem(it), n = attemptsOf(it).length;
+  if(pv.recovering) return true;
+  if(!pv.badAt) pv.badAt = Date.now();
+  if(Date.now()-pv.badAt > (live ? 20 : 6)*60000) return false;
+  pv.recovering = true; pv.tries++; pv.runOk = 0;
+  if(!live){ const t = (pv.base||0) + (v.currentTime||0); if(t > 1 && (v.currentTime||0) > 0.5) pv.resumeAt = t; else if(pv.base) pv.resumeAt = pv.base; pv.noDirect = true; }
+  else if(n > 1 && !pv.forceTx && pv.tries % 3 === 0) pv.att = (pv.att+1) % n;            // جرّب الصيغة الأخرى بين الحين والآخر
+  const w = [600,1500,2500,4000,6000,9000,15000,20000][Math.min(pv.tries-1, 7)];
+  try{ api('/api/log', {op:'add', msg:`انقطاع [${live?'بث':'فيلم'}] «${it.name||''}» — ${why}، الوضع: ${pv.mode}، محاولة ${pv.tries}`}); }catch(e){}
+  pvStop();
+  pvMsg(live ? `انقطع البث من السيرفر — إعادة الاتصال تلقائياً (محاولة ${pv.tries})...` : `انقطع الفيلم — استكمال من نفس الدقيقة (محاولة ${pv.tries})...`);
+  pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, w);
+  return true;
 }
 async function onFail(it, why){
   if(!pv || pv.cur!==it) return;
   clearTimeout(pvTimers.start);
-  const live = kindOf(it)==='live', atts = attemptsOf(it);
+  const live = isLiveItem(it), atts = attemptsOf(it);
+  if(pv.played >= 3 && recoverPlay(it, why)) return;
   const again = (ms) => { pvStop(); pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, ms); };
   if(pv.mode==='vod-direct' && !pv.started){ pv.noDirect = true; pvMsg('جاري التشغيل عبر الوسيط المحلي...'); return again(300); }
   if(!pv.started && pv.att+1 < atts.length){ pv.att++; pvMsg('جاري تجربة صيغة بديلة...'); return again(1200); }   // انتظر تحرير الاتصال ثم جرّب الصيغة التالية
   if(live && pv.tries < 3 && (pv.started || why==='stall' || why==='ended')){          // إعادة اتصال تلقائية
     pv.tries++; const w = [1500,3000,6000][pv.tries-1]; pvStop(); pvMsg(`انقطع البث — إعادة الاتصال (${pv.tries}/3)...`);
-    pvTimers.re = setTimeout(() => { if(pv && pv.cur===it){ pv.started = false; pv.att = 0; startAttempt(it); } }, w); return;
+    pvTimers.re = setTimeout(() => { if(pv && pv.cur===it){ pv.att = 0; startAttempt(it); } }, w); return;
   }
-  pvStop();
+  pvStop(); keepAwake(false);
   await new Promise(res => setTimeout(res, 1200));          // لا تفحص قبل أن يغلق السيرفر الاتصال السابق
   if(!pv || pv.cur!==it) return;
   if(!live && pv.type==='xtream' && !it._resolved){          // فيلم/حلقة: ابحث عن الامتداد الحقيقي للملف
@@ -4872,8 +5558,8 @@ function resumeTo(it){
 let lastResSave = 0;
 function saveResume(it){
   const v = $('#pvVideo'), now = Date.now(); if(now-lastResSave < 5000 || !v.duration) return; lastResSave = now;
-  const k = sk()+'|'+itemKey(it);
-  if(v.currentTime > v.duration-30) delete UI.resume[k]; else UI.resume[k] = Math.floor(v.currentTime);
+  const k = sk()+'|'+itemKey(it), t = (pv.forceTx ? pv.base||0 : 0) + v.currentTime;
+  if(!pv.forceTx && v.currentTime > v.duration-30) delete UI.resume[k]; else UI.resume[k] = Math.floor(t);
   saveSoon();
 }
 // ---------------- لصق / نسخ في النافذة المستقلة (ماك) ----------------
@@ -5032,7 +5718,7 @@ $('#pvExt').onclick = async () => {
   pvMsg('جاري الفتح في مشغّل خارجي...');
   const useProxy = proxyOf(pv.r) || ($('#proxy').value||'').trim();
   try{
-    const res = await api('/api/open', {path:surl(it, atts[0].ext), direct: useProxy ? '' : directUrl(it)});
+    const res = await api('/api/open', {path:surl(it, atts[0].ext) + (isLiveItem(it) && !isHlsUrl(it, atts[0]) ? '&live=1' : ''), direct: useProxy ? '' : directUrl(it)});
     if(res.ok){ toast('يُفتح الآن في ' + (res.via||'المشغّل')); pvMsg('تم الإرسال إلى المشغّل الخارجي.'); }
     else { toast('لم يُعثر على مشغّل'); pvMsg((res.reason||'تعذّر العثور على مشغّل خارجي')+' — ثبّت VLC أو mpv أو حدّد مساراً في الإعدادات.'); }
   }catch(e){ toast('تعذّر الفتح الخارجي'); }
@@ -5284,7 +5970,7 @@ $('#tb').onclick = async e => {
   else if(a==='del') delRows([id]);
   else if(a==='up' || a==='down'){
     const tr0 = b.closest('tr'), y0 = tr0.getBoundingClientRect().top;
-    curRow = id; moveRow(id, a==='up' ? -1 : 1);
+    curRow = id; moveRow(id, a==='up' ? -1 : 1); needRow(id);
     const tr1 = document.querySelector(`#tb tr[data-id="${id}"]`);
     if(tr1){ const dy = tr1.getBoundingClientRect().top - y0; const sc = tr1.closest('.tw'); if(sc && sc.scrollHeight > sc.clientHeight + 2) sc.scrollTop += dy; else window.scrollBy(0, dy); }
   }
@@ -5337,6 +6023,7 @@ function moveBlock(ids, target){
   flashRows(block.map(r => r.id));
 }
 function flashRows(ids){
+  if(ids.length) needRow(ids[0]);
   const trs = ids.map(id => $('#tb').querySelector(`tr[data-id="${id}"]`)).filter(Boolean);
   if(!trs.length) return;
   trs[0].scrollIntoView({block:'nearest'});
@@ -5395,7 +6082,7 @@ $('#tb').addEventListener('input', e => {
 });
 
 // ---------------- الترتيب اليدوي بالسحب ----------------
-let dragId = null, dragGroup = [];
+let dragGroup = [];
 function manualMode(){ return $('#sort').value==='orig' && filter==='all' && !$('#q').value.trim() && !Object.keys(UI.colf||{}).length; }
 $('#tb').addEventListener('dragstart', e => {
   const tr = e.target.closest('tr'); if(!tr) return;
@@ -5424,7 +6111,8 @@ $('#tb').addEventListener('dragend', () => {
   $('#tb').querySelectorAll('tr.dragmate').forEach(t => t.classList.remove('dragmate'));
   if(dragId==null) return;
   const did = dragId; dragId = null;
-  const order = [...$('#tb').querySelectorAll('tr')].map(tr => +tr.dataset.id);
+  const shown = [...$('#tb').querySelectorAll('tr')].map(tr => +tr.dataset.id), inDom = new Set(shown);
+  const order = shown.concat(drawList.filter(r => !inDom.has(r.id)).map(r => r.id));        // ما لم يُرسم بعد يبقى في مكانه
   if(dragGroup.length > 1){                               // سحب جماعي: المجموعة كلها متتالية مكان السحب
     const set = new Set(dragGroup), at = order.indexOf(did);
     const target = order.slice(0, at).filter(id => !set.has(id)).length;
@@ -5444,7 +6132,7 @@ async function openDetails(r){
   const cell = (k,v) => `<div><b>${k}</b>${v==null||v===''?'—':v}</div>`;
   const base = [cell('الحالة', esc((ST[r.state]||ST.error)[0])), cell('الانتهاء', esc(r.exp_date || (r.unlimited?'غير محدود':''))), cell('الأيام المتبقية', r.unlimited?'∞':esc(r.days_left ?? '')),
     cell('الاتصالات', (r.max_cons!=null||r.active_cons!=null) ? esc(`${r.active_cons ?? '?'} / ${r.max_cons ?? '?'}`) : ''), cell('تاريخ الإنشاء', esc(r.created||'')), cell('تجريبي', r.trial==null?'':(r.trial?'نعم':'لا')),
-    cell('الاستجابة', r.ping_ms!=null ? esc(r.ping_ms)+' ms':''), cell('التقييم', scoreOf(r) ?? ''), cell('عدد القنوات', tnum(r.channels)), cell('المنطقة الزمنية', esc(r.server_tz||'')),
+    cell('الاستجابة', r.ping_ms!=null ? esc(r.ping_ms)+' ms':''), cell('التقييم', scoreOf(r) ?? ''), cell('نسبة الثبات', relOf(r)!=null ? `${relOf(r)}% (${esc(r.rel.ok)} من ${esc(r.rel.n)} فحصاً${r.rel.since ? ' منذ '+new Date(r.rel.since*1000).toLocaleDateString() : ''})` : 'تظهر بعد 3 فحوص متباعدة'), cell('عدد القنوات', tnum(r.channels)), cell('المنطقة الزمنية', esc(r.server_tz||'')),
     cell('محتوى للكبار', (r.adult ? (r.adult.adult ? '🔞 نعم — ' + esc(r.adult.hits.slice(0,6).join('، ')) : (r.adult.manual ? 'لا (أُزيلت العلامة يدوياً)' : 'لا')) : 'لم يُفحص') +
       (r.adult && r.adult.adult ? ' <button class="sec" id="dtUnAdult" style="padding:2px 8px;font-size:12px">إزالة العلامة</button>' : '') +
       (r.adult && r.adult.manual ? ' <button class="sec" id="dtReAdult" style="padding:2px 8px;font-size:12px">إعادة الفحص التلقائي</button>' : '') +
@@ -5513,6 +6201,108 @@ $('#colmenu').onchange = e => {
 };
 document.addEventListener('click', () => $('#colmenu').classList.remove('on'));
 
+// قوائم الأزرار المجمعة
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-menu]'), id = b && b.dataset.menu;
+  document.querySelectorAll('.mlst.on').forEach(m => { if(m.id !== id) m.classList.remove('on'); });
+  if(!b) return;
+  const m = $('#'+id); m.style.left = m.style.right = m.style.marginTop = ''; m.classList.toggle('on');
+  if(m.classList.contains('on')){ const rc = m.getBoundingClientRect(); if(rc.left < 6){ m.style.left = '0'; m.style.right = 'auto'; } else if(rc.right > innerWidth-6){ m.style.right = '0'; m.style.left = 'auto'; }
+    const over = rc.bottom - innerHeight + 8; if(over > 0) m.style.marginTop = -Math.min(over, rc.top-8) + 'px'; }
+});
+
+// ---------------- إخفاء البيانات عند مشاركة الشاشة ----------------
+function applyPriv(){ const on = !!UI.priv; document.body.classList.toggle('priv', on); $('#btnPriv').classList.toggle('on', on); $('#btnPriv').textContent = on ? '👁 إظهار البيانات' : '🙈 إخفاء البيانات'; }
+$('#btnPriv').onclick = () => { UI.priv = !UI.priv; applyPriv(); saveSoon(); toast(UI.priv ? 'أُخفيت أسماء المستخدمين وكلمات المرور — تظهر الخانة عند الكتابة فيها فقط' : 'البيانات ظاهرة الآن'); };
+
+// ---------------- التنبيهات ----------------
+const nameOf = r => r.title || defaultName(r.host);
+function drawBell(){
+  const l = UI.alerts || [], n = l.filter(a => !a.read).length;
+  $('#bellN').textContent = n; $('#bellN').classList.toggle('on', n > 0);
+}
+function addAlert(kind, r, text){
+  UI.alerts = UI.alerts || [];
+  UI.alerts.unshift({t:Date.now(), kind, key:favKey(r), name:nameOf(r), text});
+  if(UI.alerts.length > 100) UI.alerts.length = 100;
+  drawBell(); saveSoon();
+}
+function pushNote(title, lines){                              // إشعار واحد يجمع كل ما حدث
+  if(SET.notify===false || !lines.length) return;
+  const body = lines.slice(0,3).join('\n') + (lines.length > 3 ? `\nو${lines.length-3} غيرها` : '');
+  api('/api/notify', {title, body}).catch(()=>{});
+}
+function checkExpiring(){                                     // مرة عند بلوغ المدة المحددة، ومرة في اليوم الأخير
+  const lim = Math.max(1, +SET.notify_days || 3), out = []; UI.alSeen = UI.alSeen || {};
+  if(SET.notify===false) return;
+  for(const r of rows){
+    if(grp(r.state)!=='ok' || r.unlimited || r.days_left==null || r.days_left < 0 || r.days_left > lim) continue;
+    const k = favKey(r), stage = r.days_left < 1 ? 2 : 1, was = UI.alSeen[k];
+    if(was && was.e===r.exp_ts && was.s >= stage) continue;
+    UI.alSeen[k] = {e:r.exp_ts, s:stage};
+    const t = r.days_left < 1 ? 'ينتهي خلال 24 ساعة' : r.days_left===1 ? 'ينتهي بعد يوم' : r.days_left===2 ? 'ينتهي بعد يومين' : `ينتهي بعد ${r.days_left} أيام`;
+    addAlert('exp', r, t); out.push(`${nameOf(r)}: ${t}`);
+  }
+  pushNote('⏳ اشتراك يقترب من الانتهاء', out);
+}
+// بعد كل فحص: من كان يعمل وتوقف؟ في الفحص الدوري نتأكد مرة ثانية قبل الإشعار حتى لا نزعجك بتعثر لحظي
+async function afterCheck(list, before, auto){
+  const down = () => list.filter(r => before.get(r.id)==='ok' && ['offline','bad','expired'].includes(grp(r.state)));
+  let fell = down();
+  if(auto && fell.some(r => grp(r.state)==='offline')){
+    msg(`${fell.length} سيرفر توقف — إعادة التأكد بعد دقيقة...`);
+    await new Promise(z => setTimeout(z, 60000));
+    const again = fell.filter(r => rows.includes(r) && grp(r.state)==='offline');
+    if(!running && again.length) await runChecks(again, {quiet:true});
+    fell = down().filter(r => rows.includes(r));
+  }
+  fell.forEach(r => addAlert('down', r, grp(r.state)==='expired' ? 'انتهى اشتراكه' : 'توقف عن العمل — '+(r.message||(ST[r.state]||ST.error)[0])));
+  if(auto) pushNote('⬇ سيرفر توقف', fell.map(r => `${nameOf(r)}: ${grp(r.state)==='expired' ? 'انتهى الاشتراك' : 'لا يعمل'}`));
+  checkExpiring();
+}
+setInterval(() => { if(!running){ refreshExpiry(rows); checkExpiring(); } }, 1800000);
+$('#btnBell').onclick = e => {
+  e.stopPropagation(); const m = $('#bellm'); if(m.classList.contains('on')){ m.classList.remove('on'); return; }
+  const l = UI.alerts || [], ic = {exp:'⏳', down:'⬇'};
+  m.innerHTML = l.length ? l.map(a => `<div class="al" data-k="${esc(a.key)}">${ic[a.kind]||'🔔'} <b class="ltr">${esc(a.name)}</b> — ${esc(a.text)}<div class="small">${esc(new Date(a.t).toLocaleString())}</div></div>`).join('') + '<div class="row"><button class="sec" id="bellClr">🧹 مسح التنبيهات</button></div>'
+    : `<div class="small" style="padding:8px">لا توجد تنبيهات. ${+SET.auto_hours ? '' : 'لتصلك تنبيهات التوقف، فعّل «الفحص الدوري» من الإعدادات.'}</div>`;
+  l.forEach(a => { a.read = true; }); drawBell(); saveSoon(); m.classList.add('on');
+};
+$('#bellm').onclick = e => {
+  e.stopPropagation();
+  if(e.target.id==='bellClr'){ UI.alerts = []; drawBell(); saveSoon(); $('#bellm').classList.remove('on'); return; }
+  const a = e.target.closest('.al'); if(!a) return;
+  const r = rows.find(x => favKey(x)===a.dataset.k); $('#bellm').classList.remove('on');
+  if(!r) return toast('هذا السيرفر لم يعد في القائمة');
+  filter = 'all'; $('#q').value = ''; UI.colf = {}; render(); flashRows([r.id]);
+};
+document.addEventListener('click', () => $('#bellm').classList.remove('on'));
+
+// ---------------- تنظيف مقترح ----------------
+function downDays(r){                                         // منذ متى وهو متوقف (حسب سجل الفحوص)
+  const h = r.hist || []; let first = null;
+  for(let i=h.length-1;i>=0;i--){ if(['active','active_m3u'].includes(h[i].s)) break; first = h[i].t; }
+  return first==null ? null : (Date.now()/1000-first)/86400;
+}
+function cleanCands(){
+  const ex = Math.max(0, +$('#clnExp').value||0), of = Math.max(0, +$('#clnOff').value||0), out = [];
+  for(const r of rows){
+    if(r.qOk) continue; const g = grp(r.state), dd = downDays(r);
+    if(g==='expired'){ const n = r.days_left!=null ? -r.days_left : (dd||0); if(n >= ex) out.push([r, r.days_left!=null ? `منتهٍ منذ ${Math.max(0,Math.floor(n))} يوم` : 'منتهٍ']); }
+    else if((g==='offline' || g==='bad') && dd!=null && dd >= of) out.push([r, `${g==='bad' ? (ST[r.state]||ST.error)[0] : 'لا يستجيب'} منذ ${dd < 1 ? 'أقل من يوم' : Math.floor(dd)+' يوم'}`]);
+  }
+  return out;
+}
+function drawClean(){
+  const l = cleanCands();
+  $('#clnList').innerHTML = l.length ? l.map(([r,w]) => `<label class="opt" style="padding:5px 2px;border-bottom:1px solid var(--line)"><input type="checkbox" class="cl" value="${r.id}" checked><b class="ltr" style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(nameOf(r))}</b><span class="ltr small sec-t">${esc(r.username||'')}</span><span class="small">${esc(w)}</span></label>`).join('') : '<div class="small" style="padding:14px;text-align:center">لا يوجد ما يُقترح حذفه بهذه المدة.</div>';
+  cntClean();
+}
+function cntClean(){ const n = document.querySelectorAll('#clnList .cl:checked').length; $('#clnN').textContent = n ? `المحدد: ${n}` : ''; $('#clnGo').disabled = !n; }
+$('#btnClean').onclick = () => { if(!rows.length) return toast('لا توجد سيرفرات'); $('#clnm').classList.add('on'); drawClean(); };
+$('#clnExp').oninput = $('#clnOff').oninput = drawClean; $('#clnList').onchange = cntClean; $('#clnClose').onclick = () => closeOv('#clnm');
+$('#clnGo').onclick = () => { const ids = [...document.querySelectorAll('#clnList .cl:checked')].map(x => +x.value); closeOv('#clnm'); delRows(ids); };
+
 // ---------------- الإعدادات / السجل / التحديث ----------------
 async function loadSettings(){
   try{
@@ -5527,7 +6317,7 @@ async function loadSettings(){
 }
 function fillSettings(){
   $('#sTmo').value = SET.timeout; $('#sConc').value = SET.conc; $('#sDom').value = SET.per_domain; $('#sAuto').value = SET.auto_hours;
-  $('#sTestCh').value = SET.test_channels || ''; $('#sDeep').checked = !!SET.deep_default; $('#sCount').checked = !!SET.count_default; $('#sNoport').checked = SET.noport!==false; $('#sAdult').checked = SET.adult_scan!==false; $('#sEngine').value = SET.window_engine || 'auto'; $('#sUaAuto').checked = SET.ua_auto!==false; $('#sUpd').checked = SET.updates!==false;
+  $('#sTestCh').value = SET.test_channels || ''; $('#sDeep').checked = !!SET.deep_default; $('#sCount').checked = !!SET.count_default; $('#sNoport').checked = SET.noport!==false; $('#sAdult').checked = SET.adult_scan!==false; $('#sEngine').value = SET.window_engine || 'auto'; $('#sUaAuto').checked = SET.ua_auto!==false; $('#sUpd').checked = SET.updates!==false; $('#sNotify').checked = SET.notify!==false; $('#sNotDays').value = SET.notify_days || 3;
   $('#sPlayer').value = SET.ext_player || 'auto'; $('#sPlayerPath').value = SET.ext_player_path || ''; $('#sDirect').checked = !!SET.ext_direct; $('#sFfmpeg').value = SET.ffmpeg_path || '';
   const f = (n,p) => `${n}: ${p ? '✅' : '—'}`;
   $('#sCaps').textContent = `الأدوات المكتشفة — ${f('ffmpeg',CAPS.ffmpeg)} | ${f('VLC',CAPS.vlc)} | ${f('mpv',CAPS.mpv)}${CAPS.iina!==undefined&&CAPS.platform==='darwin'?' | '+f('IINA',CAPS.iina):''}${CAPS.platform&&CAPS.platform.startsWith('win')?' | '+f('PotPlayer',CAPS.potplayer):''}`;
@@ -5535,6 +6325,8 @@ function fillSettings(){
 }
 $('#btnSet').onclick = async () => { await loadSettings(); fillSettings(); $('#st').classList.add('on'); };
 $('#stClose').onclick = () => closeOv('#st');
+$('#sNotTest').onclick = async () => { let ok = false; try{ ok = (await api('/api/notify', {title:'Mo IPTV Checker', body:'هكذا ستصلك التنبيهات.'})).ok; }catch(e){} toast(ok ? 'أُرسل الإشعار — إن لم يظهر فاسمح بالإشعارات من إعدادات النظام' : 'تعذّر إظهار الإشعار من النظام — التنبيهات ستظهر داخل البرنامج في 🔔', null, null, 6000); };
+$('#proxyChip').onclick = async () => { await loadSettings(); fillSettings(); $('#st').classList.add('on'); $('#secProxy').scrollIntoView({block:'center'}); };
 $('#sUpdNow').onclick = () => { closeOv('#st'); checkUpdate(true); };
 $('#sRestore').onclick = async () => {
   $('#bkm').classList.add('on'); $('#bkmTb').innerHTML = '<tr><td>⏳</td></tr>';
@@ -5556,7 +6348,7 @@ $('#bkmTb').onclick = async e => {
 };
 $('#sSave').onclick = async () => {
   const d = {timeout:+$('#sTmo').value||15, conc:+$('#sConc').value||8, per_domain:+$('#sDom').value||2, auto_hours:+$('#sAuto').value||0,
-    test_channels:$('#sTestCh').value.trim(), deep_default:$('#sDeep').checked, count_default:$('#sCount').checked, noport:$('#sNoport').checked, adult_scan:$('#sAdult').checked, window_engine:$('#sEngine').value, ua_auto:$('#sUaAuto').checked, updates:$('#sUpd').checked, ext_player:$('#sPlayer').value,
+    test_channels:$('#sTestCh').value.trim(), deep_default:$('#sDeep').checked, count_default:$('#sCount').checked, noport:$('#sNoport').checked, adult_scan:$('#sAdult').checked, window_engine:$('#sEngine').value, ua_auto:$('#sUaAuto').checked, updates:$('#sUpd').checked, notify:$('#sNotify').checked, notify_days:Math.max(1, +$('#sNotDays').value||3), ext_player:$('#sPlayer').value,
     ext_player_path:$('#sPlayerPath').value.trim(), ext_direct:$('#sDirect').checked, ffmpeg_path:$('#sFfmpeg').value.trim()};
   try{ const r = await api('/api/settings', {op:'set', data:d}); SET = Object.assign(SET, r.settings||d); CAPS = r.caps||CAPS; }catch(e){ return toast('تعذر الحفظ'); }
   $('#tmo').value = SET.timeout; $('#conc').value = SET.conc; $('#noport').checked = SET.noport!==false; render(); closeOv('#st'); toast('تم حفظ الإعدادات');
@@ -5657,15 +6449,15 @@ async function restoreSession(){
     if(d.text && !$('#inp').value) $('#inp').value = d.text;
     if(UI.chq) $('#chq').value = UI.chq;
     if(Array.isArray(UI.chKinds)){ $('#chkLive').checked = UI.chKinds.includes('live'); $('#chkVod').checked = UI.chKinds.includes('vod'); $('#chkSeries').checked = UI.chKinds.includes('series'); }
-    renderChSaved();
+    renderChSaved(); applyPriv(); drawBell(); setTimeout(checkExpiring, 4000);
     setTimeout(() => { try{ lastSaved = JSON.stringify(sessionData()); }catch(e){} }, 0);   // لا تحفظ نسخة لم تتغير
   }catch(e){ if(sessRev === null) sessRev = 0; }
 }
 
 // ---------------- فحص دوري تلقائي ----------------
 setInterval(() => {
-  const h = +SET.auto_hours || 0; if(!h || running || !rows.length) return;
-  if(Date.now() - (UI.lastAuto||0) >= h*3600*1000){ UI.lastAuto = Date.now(); msg('فحص دوري تلقائي...'); runChecks(rows.slice()); }
+  const h = +SET.auto_hours || 0; if(!h || running || !rows.length || watching()) return;       // لا فحص أثناء المشاهدة
+  if(Date.now() - (UI.lastAuto||0) >= h*3600*1000){ UI.lastAuto = Date.now(); msg('فحص دوري تلقائي...'); runChecks(rows.slice(), {auto:true}); }
 }, 60000);
 
 // ---------------- اختصارات لوحة المفاتيح ----------------
@@ -5676,7 +6468,7 @@ document.addEventListener('keydown', e => {
     if($('#fmenu').classList.contains('on')) return closeFMenu();
     if($('#grpm').classList.contains('on')) return closeOv('#grpm');
     if($('#ov').classList.contains('on')) return pvClose();
-    for(const id of ['#bkm','#grpm','#uam','#dt','#ad','#st','#lg','#chm']) if($(id).classList.contains('on')){ closeOv(id); return; }
+    for(const id of ['#clnm','#bkm','#grpm','#uam','#dt','#ad','#st','#lg','#chm']) if($(id).classList.contains('on')){ closeOv(id); return; }
     return;
   }
   if((e.ctrlKey||e.metaKey) && e.key==='Enter' && !running){ e.preventDefault(); $('#btnGo').click(); return; }
@@ -5784,22 +6576,39 @@ class Handler(BaseHTTPRequestHandler):
         return (f"{srv['host']}/{seg}/{urllib.parse.quote(srv['username'])}/"
                 f"{urllib.parse.quote(srv['password'])}/{sid}.{ext}")
 
+    def _fail_stream(self, code, url):
+        log_event('stream', f'{code} {url}')
+        try:
+            self.send_response(code)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        except Exception:
+            pass
+
     def _serve(self, srv, url, q):
         """يمرّر البث من السيرفر إلى المشغّل (مع البروكسي الخاص بالسيرفر) ويعيد كتابة قوائم HLS."""
         if q.get('probe'):
             return self._send(200, json.dumps(probe_upstream(url, srv), ensure_ascii=False),
                               'application/json; charset=utf-8')
-        up, err = open_upstream(url, srv, self.headers.get('Range'))
+        rng, sid = self.headers.get('Range'), q.get('s')
+        key, kept, up, err = (sid, url), {}, None, None
+        if q.get('hs') or '.m3u8' in url:
+            kept = _hls_get(key)
+            if kept.get('final') and kept['final'] != url:     # أكمل على رابط الجلسة نفسه بدل طلب جلسة جديدة كل مرة
+                up, err = open_upstream(kept['final'], srv, rng, timeout=10, ua_only=kept.get('ua'))
         if up is None:
-            code = err.code if isinstance(err, urllib.error.HTTPError) else 502
-            log_event('stream', f'{code} {url}')
-            try:
-                self.send_response(code)
-                self.send_header('Content-Length', '0')
-                self.end_headers()
-            except Exception:
-                pass
-            return
+            up, err = open_upstream(url, srv, rng)
+        for w in ((0.4, 1.2) if q.get('hs') else (1, 2, 3) if q.get('rs') and _retryable(err) else (1.5,) if q.get('live') and _retryable(err) else ()) if up is None and not kept else ():
+            if not _nap(self.connection, w):
+                return
+            up, err = open_upstream(url, srv, rng, timeout=10)
+            if up is not None:
+                break
+        if up is None:
+            if kept.get('text') and time.time() - kept.get('ok', 0) < 75:      # القائمة تعذّرت لحظياً: أعد آخر نسخة
+                return self._send(200, kept['text'], 'application/vnd.apple.mpegurl')
+            return self._fail_stream(err.code if isinstance(err, urllib.error.HTTPError) else 502, url)
+        _touch()
         try:
             final = up.geturl()
             ctype = up.headers.get('Content-Type') or ''
@@ -5807,17 +6616,20 @@ class Handler(BaseHTTPRequestHandler):
             if 'mpegurl' in ctype.lower() or path.endswith(('.m3u8', '.m3u')):
                 body = up.read(30_000_000).decode('utf-8', 'replace')
                 if body.lstrip().startswith('#EXTM3U'):
-                    sid = q.get('s')
                     text = rewrite_hls(body.lstrip(), final,
-                                       lambda u: f"/relay?t={TOKEN}&s={sid}&u={urllib.parse.quote(u, safe='')}")
+                                       lambda u: f"/relay?t={TOKEN}&s={sid}&hs=1&u={urllib.parse.quote(u, safe='')}")
+                    if '#EXTINF' in text and '#EXT-X-ENDLIST' not in text and len(text) < 500_000:
+                        _hls_put(key, final=final, text=text, ok=time.time(), at=time.time(),
+                                 ua=getattr(up, 'mo_ua', None))
                     return self._send(200, text, 'application/vnd.apple.mpegurl')
                 return self._send(200, body, ctype or 'text/plain; charset=utf-8')
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except Exception:
                 pass
-            self.send_response(getattr(up, 'status', 200) or 200)
-            for h in ('Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges'):
+            live, status = bool(q.get('live')), getattr(up, 'status', 200) or 200
+            self.send_response(status)
+            for h in ('Content-Type',) if live else ('Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges'):
                 v = up.headers.get(h)
                 if v:
                     self.send_header(h, v)
@@ -5825,13 +6637,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Content-Type', 'video/mp2t' if path.endswith('.ts') else 'application/octet-stream')
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
+
+            def url_of():
+                return self._upstream_url(srv, q)
+            if live:
+                return pump_live(up, url_of, srv, self.connection, self.wfile.write)
+            ln = up.headers.get('Content-Length') or ''
+            m = re.match(r'bytes (\d+)-(\d+)', up.headers.get('Content-Range') or '')
+            if ln.isdigit() and int(ln) and not up.headers.get('Content-Encoding') and (status == 200 or m):
+                a = int(m.group(1)) if m else 0
+                return pump_file(up, url_of, srv, self.connection, self.wfile.write, a, a + int(ln))
             rd = getattr(up, 'read1', None) or up.read     # read1: يرسل ما وصل فوراً بدل انتظار امتلاء الكتلة
             while True:
                 chunk = rd(131072)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except Exception as e:
             log_event('stream', f'تعطّل البث: {e}')
@@ -5853,8 +6675,14 @@ class Handler(BaseHTTPRequestHandler):
         inp = f'http://127.0.0.1:{port}{src}'
         mode = q.get('mode') or 'full'
         fmt = q.get('fmt') or 'ts'
-        args = [ff, '-hide_banner', '-loglevel', 'error', '-nostdin', '-fflags', '+genpts+discardcorrupt',
-                '-i', inp, '-map', '0:v:0?', '-map', '0:a:0?']
+        args = [ff, '-hide_banner', '-loglevel', 'error', '-nostdin', '-fflags', '+genpts+discardcorrupt']
+        try:
+            ss = max(0.0, float(q.get('ss') or 0))
+        except ValueError:
+            ss = 0.0
+        if ss and fmt == 'mp4':                            # استكمال فيلم مُحوَّل من موضعه
+            args += ['-ss', f'{ss:.2f}']
+        args += ['-i', inp, '-map', '0:v:0?', '-map', '0:a:0?']
         if mode == 'audio':
             args += ['-c:v', 'copy']
         else:
@@ -6000,6 +6828,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/settings':
             return {'settings': set_settings(data.get('data')) if data.get('op') == 'set' else get_settings(),
                     'caps': get_caps()}
+        if path == '/api/notify':
+            return {'ok': notify(sget('title') or 'Mo IPTV Checker', sget('body'))}
         if path == '/api/log':
             if data.get('op') == 'clear':
                 _LOG.clear()
@@ -6134,6 +6964,7 @@ class Handler(BaseHTTPRequestHandler):
             if not (data.get('trial') and out.get('state') not in ('active', 'active_m3u', 'expired')):   # محاولة أولى قبل البروكسي
                 prev, hist = hist_record(hist_key(typ, data), out)
                 out['prev'], out['hist'] = prev, hist
+                out['rel'] = stability(_hist_all(hist_key(typ, data)))
             log_event('check', f"{typ} {out.get('state')} {hk} {data.get('username', '')} {out.get('message', '')}")
             return out
         self._send(404, 'not found', 'text/plain; charset=utf-8')
@@ -6169,6 +7000,7 @@ def main():
         except Exception as e:
             print('selftest FAILED:', e)
             sys.exit(1)
+        print('selftest notify:', notify('Mo IPTV Checker', 'selftest'))      # للعلم فقط
         print('selftest OK', VERSION)
         return
     args = [a for a in sys.argv[1:] if not a.startswith('-')]

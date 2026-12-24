@@ -244,6 +244,263 @@ class TestSessionSettingsLog(Base):
         self.assertEqual(ic._DATA_DIR, os.environ['MOIPTV_DATA'])
 
 
+# ---------------- 8.0: تشغيل بلا انقطاع ----------------
+def _ts(v):
+    return bytes([0x21 | (v >> 30 & 7) << 1, v >> 22 & 255, (v >> 15 & 127) << 1 | 1, v >> 7 & 255, (v & 127) << 1 | 1])
+
+
+def ts_frames(first, count, step=3600, base=0, key=25, audio=True):
+    """بث TS مصغّر: كل إطار فيديو حزمتان، ومعه إطار صوت. رقم الإطار مكتوب داخله."""
+    out, cc = [], {}
+
+    def pkt(pid, body, start):
+        cc[pid] = (cc.get(pid, -1) + 1) & 15
+        pad = 184 - len(body)
+        af = b''
+        if pad > 0:
+            af = bytes([pad - 1]) + (b'\x00' + b'\xff' * (pad - 2) if pad > 1 else b'')
+        out.append(bytes([0x47, (0x40 if start else 0) | pid >> 8, pid & 255, (0x30 if pad else 0x10) | cc[pid]]) + af + body)
+    for n in range(first, first + count):
+        t = (base + n * step) % (1 << 33)
+        nal = b'\x00\x00\x01' + (b'\x65' if n % key == 0 else b'\x41') + b'V%08d' % n
+        pes = b'\x00\x00\x01\xe0\x00\x00\x80\x80\x05' + _ts(t) + nal
+        pkt(0x100, pes + b'x' * (184 - len(pes)), True)
+        pkt(0x100, b'y' * 100, False)
+        if audio:
+            pes = b'\x00\x00\x01\xc0\x00\x40\x80\x80\x05' + _ts(t) + b'A%08d' % n
+            pkt(0x101, pes, True)
+    return b''.join(out)
+
+
+def ts_read(data):
+    """يعيد [(رقم الإطار، التوقيت)] للفيديو والصوت، ويتأكد من تسلسل عدّادات الحزم."""
+    import re as _re
+    v, a, cc, bad = [], [], {}, 0
+    for i in range(0, len(data), 188):
+        p = data[i:i + 188]
+        assert p[0] == 0x47 and len(p) == 188
+        pid = (p[1] & 31) << 8 | p[2]
+        if pid in cc and (cc[pid] + 1) & 15 != p[3] & 15:
+            bad += 1
+        cc[pid] = p[3] & 15
+        m = _re.search(rb'([VA])(\d{8})', p)
+        if p[1] & 0x40 and m:
+            o = 4 + (1 + p[4] if p[3] & 0x20 else 0)
+            (v if m.group(1) == b'V' else a).append((int(m.group(2)), ic._rd_ts(p, o + 9)))
+    return v, a, bad
+
+
+class TestStitch(unittest.TestCase):
+    def go(self, *parts, size=1000):
+        st, out = ic.TsStitch(), b''
+        for k, p in enumerate(parts):
+            if k:
+                st.reconnect()
+            for i in range(0, len(p), size):
+                out += st.feed(p[i:i + size])
+        return st, out
+
+    def steady(self, frames, step=3600):
+        d = [ic._sdiff(b[1], a[1]) for a, b in zip(frames, frames[1:])]
+        self.assertEqual(set(d), {step}, d)
+
+    def test_plain_untouched(self):
+        src = ts_frames(0, 60)
+        _, out = self.go(src)
+        self.assertTrue(src.startswith(out[:188 * 100]))
+        self.assertEqual([x[0] for x in ts_read(out)[0]], list(range(59)))
+
+    def test_overlap_exact(self):
+        cut = ts_frames(0, 60)[:-250]                     # انقطع في منتصف إطار
+        _, out = self.go(cut, ts_frames(30, 80), ts_frames(70, 90))
+        v, a, bad = ts_read(out)
+        self.assertEqual([x[0] for x in v], list(range(v[-1][0] + 1)))
+        self.steady(v)
+        self.assertEqual([x[0] for x in a], list(range(a[-1][0] + 1)))
+        self.assertEqual(bad, 0)
+
+    def test_gap_starts_on_key(self):
+        _, out = self.go(ts_frames(0, 60), ts_frames(110, 100))
+        v, a, bad = ts_read(out)
+        nums = [x[0] for x in v]
+        self.assertEqual(nums[nums.index(58) + 1:][0], 125)       # أول إطار مفتاحي بعد الفراغ
+        self.steady(v)
+        self.assertTrue(all(ic._sdiff(b[1], x[1]) > 0 for x, b in zip(a, a[1:])))
+        self.assertEqual(bad, 0)
+
+    def test_source_restart_and_wrap(self):
+        _, out = self.go(ts_frames(0, 60, base=5_000_000_000), ts_frames(0, 60, base=100))
+        self.steady(ts_read(out)[0])
+        _, out = self.go(ts_frames(0, 100, base=(1 << 33) - 100_000))
+        v = ts_read(out)[0]
+        self.steady(v)
+        self.assertTrue(all(b[1] > x[1] for x, b in zip(v, v[1:])))    # لا التفاف يراه المشغّل
+
+    def test_jump_inside_stream(self):
+        _, out = self.go(ts_frames(0, 50, base=900_000_000) + ts_frames(0, 60, base=77))
+        self.steady(ts_read(out)[0])
+
+    def test_garbage_and_audio_only(self):
+        src = bytearray(ts_frames(0, 60))
+        src[5000:5100] = b'\x00' * 77
+        _, out = self.go(bytes(src))
+        self.assertGreater(len(ts_read(out)[0]), 50)
+
+
+class TestLongPlay(unittest.TestCase):
+    """سيرفر يقطع الاتصال أثناء البث والأفلام."""
+    @classmethod
+    def setUpClass(cls):
+        from http.server import BaseHTTPRequestHandler
+        cls.st = st = {'live': 0, 'file': [], 'pl': 0, 'mode': '', 'seg': 0}
+        cls.FILE = bytes(range(256)) * 8000
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def head(self, code, ctype, n=None, **h):
+                self.send_response(code)
+                self.send_header('Content-Type', ctype)
+                if n is not None:
+                    self.send_header('Content-Length', str(n))
+                for k, v in h.items():
+                    self.send_header(k.replace('_', '-'), v)
+                self.end_headers()
+
+            def do_GET(self):
+                p = self.path
+                if '/live/' in p and p.endswith('.ts'):
+                    st['live'] += 1
+                    k = st['live']
+                    if st['mode'] == 'refuse' and k in (2, 3):
+                        return self.head(403, 'text/plain', 0)
+                    self.head(200, 'video/mp2t')
+                    i = {'refuse': max(0, k - 3)}.get(st['mode'], k - 1)
+                    try:
+                        self.wfile.write(ts_frames(i * 40, 60))
+                        if k >= 5:
+                            time.sleep(8)
+                    except OSError:
+                        pass
+                    return
+                if '/movie/' in p:
+                    r = self.headers.get('Range')
+                    st['file'].append(r)
+                    a = int(r[6:].split('-')[0]) if r and st['mode'] != 'norange' else 0
+                    n = len(self.server.data) - a
+                    if r and st['mode'] != 'norange':
+                        self.head(206, 'video/mp4', n, Content_Range=f'bytes {a}-{len(self.server.data) - 1}/{len(self.server.data)}')
+                    else:
+                        self.head(200, 'video/mp4', n)
+                    lim = 700_000 if st['mode'] != 'norange' or len(st['file']) == 1 else 1 << 30
+                    try:
+                        self.wfile.write(self.server.data[a:a + lim])
+                        self.wfile.flush()
+                        self.connection.shutdown(2)
+                    except OSError:
+                        pass
+                    return
+                if p.endswith('.m3u8'):
+                    if '/live/' in p:
+                        self.head(302, 'text/plain', 0, Location='/edge/tok%d.m3u8' % st['pl'])
+                        st['pl'] += 1
+                        return
+                    if st['mode'] == 'plbad':
+                        return self.head(403, 'text/plain', 0)
+                    b = f'#EXTM3U\n#EXTINF:4,\n{p[6:-5]}-1.ts\n'.encode()
+                    self.head(200, 'application/vnd.apple.mpegurl', len(b))
+                    return self.wfile.write(b)
+                st['seg'] += 1
+                if st['seg'] == 1:
+                    return self.head(500, 'text/plain', 0)
+                self.head(200, 'video/mp2t', 4)
+                self.wfile.write(b'segm')
+        cls.up = ic.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        cls.up.data = cls.FILE
+        cls.app = ic.ThreadingHTTPServer(('127.0.0.1', 0), ic.Handler)
+        for x in (cls.up, cls.app):
+            threading.Thread(target=x.serve_forever, daemon=True).start()
+        cls.a = f'http://127.0.0.1:{cls.app.server_address[1]}'
+        body = json.dumps({'type': 'xtream', 'host': f'http://127.0.0.1:{cls.up.server_address[1]}', 'username': 'u', 'password': 'p'}).encode()
+        rq = urllib.request.Request(cls.a + '/api/reg', body, {'Content-Type': 'application/json', 'X-IPTV-Checker': '1'})
+        cls.sid = json.loads(urllib.request.urlopen(rq).read())['s']
+
+    def setUp(self):
+        self.st.update(live=0, file=[], pl=0, mode='', seg=0)
+
+    def url(self, x):
+        return f'{self.a}/stream?t={ic.TOKEN}&s={self.sid}&{x}'
+
+    def live(self, need):
+        r, b = urllib.request.urlopen(self.url('kind=live&id=5&ext=ts&live=1'), timeout=20), b''
+        while len(b) < need:
+            c = r.read1(65536)
+            if not c:
+                break
+            b += c
+        r.close()
+        return b[:len(b) // 188 * 188]
+
+    def test_live_survives_cuts(self):
+        for mode in ('', 'refuse'):
+            self.st.update(live=0, mode=mode)
+            v, a, bad = ts_read(self.live(188 * 3 * 130))
+            n = [x[0] for x in v]
+            self.assertEqual(n, list(range(n[-1] + 1)), mode)
+            self.assertGreater(n[-1], 120)
+            self.assertEqual(bad, 0)
+
+    def test_stop_releases_server(self):
+        self.live(188 * 10)
+        time.sleep(1.5)
+        k = self.st['live']
+        time.sleep(2)
+        self.assertEqual(self.st['live'], k)
+
+    def test_file_resumes_from_same_byte(self):
+        for mode in ('', 'norange'):
+            self.st.update(file=[], mode=mode)
+            with urllib.request.urlopen(self.url('kind=vod&id=9&ext=mp4'), timeout=20) as r:
+                self.assertEqual(r.read(), self.FILE, mode)
+            self.assertGreater(len(self.st['file']), 1)
+
+    def test_file_range_request(self):
+        rq = urllib.request.Request(self.url('kind=vod&id=9&ext=mp4'), headers={'Range': 'bytes=1000000-'})
+        with urllib.request.urlopen(rq, timeout=20) as r:
+            self.assertEqual(r.status, 206)
+            self.assertEqual(r.read(), self.FILE[1000000:])
+
+    def test_hls_sticky_and_stale(self):
+        g = lambda: urllib.request.urlopen(self.url('kind=live&id=7&ext=m3u8'), timeout=20).read().decode()
+        one = g()
+        self.assertIn('hs=1', one)
+        self.assertEqual(g(), one)
+        self.assertEqual(self.st['pl'], 1)                 # نفس الجلسة، لا جلسة جديدة في كل مرة
+        self.st['mode'] = 'plbad'
+        self.assertEqual(g(), one)                         # تعثّر لحظي: آخر قائمة سليمة
+        seg = [x for x in one.splitlines() if x.startswith('/relay')][0]
+        self.assertEqual(urllib.request.urlopen(self.a + seg, timeout=20).read(), b'segm')   # محاولة ثانية للمقطع
+
+
+class TestAlertsData(unittest.TestCase):
+    def test_stability(self):
+        t = 1_000_000
+        h = [{'t': t + i * 3600, 's': 'active' if i % 4 else 'offline'} for i in range(8)]
+        self.assertEqual({k: ic.stability(h)[k] for k in ('n', 'ok')}, {'n': 8, 'ok': 6})
+        self.assertIsNone(ic.stability([{'t': 1, 's': 'expired'}]))
+        same = [{'t': t, 's': 'offline'}, {'t': t + 20, 's': 'active'}]
+        self.assertEqual(ic.stability(same)['n'], 1)
+
+    def test_notify_text_never_in_script(self):
+        evil = '"; rm -rf / $(x) `y`'
+        cmd, env = ic.notify_cmd(evil, evil, 'darwin')
+        self.assertEqual([i for i, c in enumerate(cmd) if evil in c], [len(cmd) - 2, len(cmd) - 1])
+        cmd, env = ic.notify_cmd(evil, evil, 'win32')
+        self.assertFalse(any(evil in c for c in cmd))
+        self.assertEqual(env['MO_B'], evil)
+
+
 if __name__ == '__main__':
     unittest.main()
 
