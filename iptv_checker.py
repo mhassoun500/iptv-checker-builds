@@ -32,7 +32,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "7.8"
+VERSION = "7.9"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -187,7 +187,8 @@ def save_cfg(d):
 
 DEFAULT_SETTINGS = {'per_domain': 2, 'ffmpeg_path': '', 'ext_player': 'auto', 'ext_player_path': '',
                     'ext_direct': False, 'updates': True, 'auto_hours': 0, 'deep_default': False,
-                    'count_default': False, 'timeout': 15, 'conc': 8, 'adult_scan': True, 'ua_auto': True, 'window_engine': 'auto', 'noport': True}
+                    'count_default': False, 'timeout': 15, 'conc': 8, 'adult_scan': True, 'ua_auto': True, 'window_engine': 'auto', 'noport': True,
+                    'test_channels': ''}
 
 
 def get_settings():
@@ -283,14 +284,28 @@ BARE_HOST_RE = re.compile(
     r'^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d{2,5})?/?$|^\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?/?$', re.I)
 SEP = r'\s*[^\w\s]+\s*'          # أي فاصل:  :  =  ➤  ->  👉  |
 VAL = r'([^\s|,;]+)'
-LBL_HOST = r'(?:host|server|url|portal|panel|dns|domain|السيرفر|سيرفر|الخادم|خادم|الرابط|رابط|الهوست|هوست)'
-LBL_USER = r'(?:us[e3](?:r?\s*[nm]{1,2}[a@4]?(?:m|rn)[e3]|rn|r)|login|log\s*in|اسم\s*المستخدم|المستخدم|يوزر\s*نيم|اليوزر|يوزر)'
-LBL_PASS = r'(?:p[a@4][s5]{2}(?:\s*w[o0][rn]?[dn])?|pwd|كلمة\s*(?:المرور|السر)|الباسورد|باسورد|الرقم\s*السري|الباس|باس)'
+LBL_HOST = r'(?:host|server|url|portal|panel|dns|domain|serveur|servidor|h[oô]te|sunucu|السيرفر|سيرفر|الخادم|خادم|الرابط|رابط|الهوست|هوست)'
+LBL_USER = r'(?:us[e3](?:r?\s*[nm]{1,2}[a@4]?(?:m|rn)[e3]|rn|r)|login|log\s*in|(?:nom\s*d.?\s*)?utilisateur|identifiant|usuario|benutzer(?:name)?|kullan[iı]c[iı](?:\s*ad[iı])?|اسم\s*المستخدم|المستخدم|يوزر\s*نيم|اليوزر|يوزر)'
+LBL_PASS = r'(?:p[a@4][s5]{2}(?:\s*w[o0][rn]?[dn])?|pwd|mot\s*de\s*passe|mdp|contrase[nñ]a|clave|passwort|kennwort|[sş]ifre|كلمة\s*(?:المرور|السر)|الباسورد|باسورد|الرقم\s*السري|الباس|باس)'
 RE_HOST = re.compile(r'(?<!\w)' + LBL_HOST + SEP + VAL, re.I)
 RE_USER = re.compile(r'(?<!\w)' + LBL_USER + SEP + VAL, re.I)
 RE_PASS = re.compile(r'(?<!\w)' + LBL_PASS + SEP + VAL, re.I)
 STREAM_ID = re.compile(r'^\d+(?:\.[a-z0-9]{2,4})?$', re.I)
 PATH_KINDS = ('live', 'movie', 'series', 'timeshift', 'hls')
+# تسميات بحرف واحد في أول السطر:  U: user   P: pass
+RE_U1 = re.compile(r'^\W*u\s*[:=➤»>]+\s*([^\s|,;]+)\s*$', re.I)
+RE_P1 = re.compile(r'^\W*p\s*[:=➤»>]+\s*([^\s|,;]+)\s*$', re.I)
+# رابط بلا بروتوكول:  a.com:8080/get.php?username=...
+NOSCHEME_RE = re.compile(r'(?<![\w/.@:%-])((?:(?:[a-z0-9-]+\.)+[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})(?::\d{2,5})?'
+                         r'/(?:get|player_api|panel_api|xmltv)\.php\?)', re.I)
+RE_COMBO = re.compile(r'^([^\s:/|,;"\'<>]{3,}):([^\s:/|,;"\'<>]{3,})$')
+# كلمات تأتي قبل النقطتين في الرسائل وليست أسماء مستخدمين
+_NOT_USER = re.compile(r'^\W*(?:status|state|active|exp(?:iry|ires?|ired?|iration|_?date)?|end(?:s|date|_date)?|valid(?:ity|until)?|date|days?|'
+                       r'max(?:_?con\w*|imum)?|con(?:s|n|ns|nections?)?|creat(?:ed|ion)(?:_?at)?|trial|time(?:zone|shift)?|zone|country|'
+                       r'port|type|real|name|info|notes?|user(?:s|name)?|pass(?:word|es)?|pwd|host|server|url|dns|m3u8?|epg|portal|panel|mac|'
+                       r'channels?|live|vods?|movies?|series|by|from|hits?|telegram|instagram|whatsapp|join|https?|version|output|format|'
+                       r'categor(?:y|ies)|scan(?:ner|ned)?|sn|serial|device|signature|adults?|parent|message|city|isp|ip|proxy|bouquets?)$', re.I)
+_NOT_PASS = re.compile(r'^(?:active|unlimited|yes|no|true|false|null|none|n/a|\d{1,2}|\d{4}-\d\d-\d\d|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})$', re.I)
 
 
 def _tok(v):
@@ -301,6 +316,8 @@ def _host_of(p):
     h = p.hostname
     if not h:
         return None
+    if ':' in h:                                  # عنوان IPv6
+        h = '[' + h + ']'
     try:
         port = p.port
     except ValueError:
@@ -319,9 +336,20 @@ def _query(q):
 
 
 def parse_url(u):
-    """يرجع (host, user, pass) - قد يكون user/pass فارغين إذا الرابط بدون بيانات دخول."""
+    """يرجع (host, user, pass) - قد يكون user/pass فارغين إذا الرابط بدون بيانات دخول. الرابط المكسور يرجع فارغاً."""
+    try:
+        return _parse_url(u)
+    except ValueError:
+        return None, None, None
+
+
+def _parse_url(u):
     u = u.strip().rstrip('.,;)]}>\'"*')
     parts = u.split('|')
+    if len(parts) < 3 and re.search(r'[,;]', u) and not re.search(r'(?:username|user)=', u, re.I):   # host,user,pass
+        alt = re.split(r'[,;]', u)
+        if len(alt) >= 3 and alt[1].strip() and alt[2].strip() and not urllib.parse.urlsplit(alt[0]).path.strip('/'):
+            parts = alt
     if len(parts) >= 3 and parts[1].strip() and parts[2].strip():      # host|user|pass
         h = _host_of(urllib.parse.urlsplit(parts[0]))
         return (h, _tok(parts[1]), _tok(parts[2])) if h else (None, None, None)
@@ -344,6 +372,65 @@ def parse_url(u):
     return h, None, None
 
 
+def _extract_json(text):
+    """نص JSON: يجمع الكائنات التي فيها عنوان ومستخدم وكلمة مرور (أو بوابة وعنوان MAC). يرجع None إن لم يكن JSON."""
+    t = (text or '').strip()
+    if not t or t[0] not in '{[':
+        return None
+    try:
+        root = json.loads(t)
+    except ValueError:
+        return None
+    out = []
+
+    def pick(o, names):
+        for k, v in o.items():
+            if re.sub(r'[^a-z0-9]', '', str(k).lower()) in names and isinstance(v, (str, int)) and str(v).strip():
+                return str(v).strip()
+        return ''
+
+    def walk(o, depth=0):
+        if depth > 12:
+            return
+        if isinstance(o, list):
+            for x in o:
+                walk(x, depth + 1)
+        elif isinstance(o, dict):
+            h = pick(o, ('server', 'serverurl', 'host', 'hostname', 'url', 'dns', 'portal', 'portalurl', 'domain', 'baseurl'))
+            u = pick(o, ('username', 'user', 'login'))
+            pw = pick(o, ('password', 'pass', 'pwd'))
+            mac = pick(o, ('mac', 'macaddress'))
+            port = pick(o, ('port',))
+            if h and (u and pw or mac):
+                if not re.match(r'https?://', h, re.I):
+                    h = 'http://' + h
+                try:
+                    p = urllib.parse.urlsplit(h)
+                    base = _host_of(p)
+                    if base and port.isdigit() and not p.port:
+                        base += ':' + port
+                except ValueError:
+                    base = None
+                if base and u and pw:
+                    out.append(('x', base, u, pw))
+                elif base:
+                    out.append(('s', h, mac, ''))
+            for v in o.values():
+                walk(v, depth + 1)
+    walk(root)
+    return out
+
+
+def _qval(m, line):
+    """قيمة التسمية؛ إن كانت بين علامتي اقتباس فخذ ما بينهما فقط."""
+    i = m.start(1)
+    q = line[i - 1:i]
+    v = m.group(1)
+    if q in ('"', "'") and q in v:
+        v = v[:v.index(q)]
+    return _tok(v)
+
+
 def extract(text):
     """قراءة تكيّفية: تجمع host و user و pass بأي ترتيب، وبمجرد اكتمال الثلاثة
     تُغلق السجل وتبدأ سجلاً جديداً. تدعم: الهوست في آخر كل كتلة، أو مكتوباً مرة
@@ -359,7 +446,10 @@ def extract(text):
         portal = portal.strip().rstrip('.,;')
         if not portal.lower().startswith('http'):
             portal = 'http://' + portal
-        p = urllib.parse.urlsplit(portal)
+        try:
+            p = urllib.parse.urlsplit(portal)
+        except ValueError:
+            return
         if not p.path or p.path == '/':
             portal = portal.rstrip('/') + '/portal.php'   # مسار البوابة الافتراضي
         mac = mac.strip().upper().replace('-', ':')
@@ -410,6 +500,18 @@ def extract(text):
         if st['user'] and st['pass']:                   # الهوست أتى أخيراً → اكتمل
             flush(st['host'])
 
+    for kind, h0, a0, b0 in (_extract_json(text) or []):
+        if kind == 'x':
+            add(h0, a0, b0)
+        elif mac_re.fullmatch(a0):
+            add_stalker(h0, a0)
+    if out:
+        return out
+
+    text = re.sub(r'&(amp|quot|lt|gt|nbsp|#0?39|#x27);',                 # نص منسوخ من كود صفحة ويب
+                  lambda m: {'amp': '&', 'quot': '"', 'lt': '<', 'gt': '>', 'nbsp': ' '}.get(m.group(1).lower(), "'"),
+                  text or '', flags=re.I)
+    text = NOSCHEME_RE.sub(r'http://\1', text)
     clines = [(raw.replace('‏', '').replace('‎', '')
                .replace('﻿', '').replace('‍', '').strip())
               for raw in (text or '').splitlines()]
@@ -433,9 +535,28 @@ def extract(text):
                 return False                          # بدأت كتلة/سيرفر جديد بلا باسورد
         return False
 
+    def _single(j):
+        """سطر من كلمة واحدة بلا تسمية ولا عنوان — مرشح لأن يكون مستخدماً أو كلمة مرور."""
+        if j >= len(clines):
+            return ''
+        t = _tok(clines[j])
+        if len(t) < 3 or re.search(r'[\s|<>]', t) or not re.search(r'[A-Za-z0-9]', t) or t.startswith('#'):
+            return ''
+        if URL_RE.search(t) or BARE_HOST_RE.match(t) or mac_re.search(t) or RE_COMBO.match(t):
+            return ''
+        if RE_HOST.search(t) or RE_USER.search(t) or RE_PASS.search(t) or RE_U1.match(t) or RE_P1.match(t):
+            return ''
+        return t
+
+    combo_ok = False                                  # السطر السابق هوست وحده أو مستخدم:مرور
+    skip = 0
     for i, line in enumerate(clines):
+        if skip:
+            skip -= 1
+            continue
         if not line or line.startswith('#EXTINF'):
             continue
+        prev_combo, combo_ok = combo_ok, False
         if re.search(r'user[\s_-]*agent', line, re.I):
             continue
 
@@ -452,11 +573,12 @@ def extract(text):
                     break
             portal = portal or (line_urls[0] if line_urls else None) or pending_portal['u'] or st['host']
             if portal:
-                add_stalker(portal, macs[0])
-                if portal == st['host']:              # كان الهوست محجوزاً للـ Xtream → حرّره
+                for mc in macs:                       # البوابة نفسها قد يتبعها أكثر من MAC
+                    add_stalker(portal, mc)
+                if st['host'] and st['host'] == (parse_url(portal)[0] or portal):   # كان الهوست محجوزاً للـ Xtream → حرّره
                     st['host'] = st['user'] = st['pass'] = None
                     st['fresh'] = False
-                pending_portal['u'] = None
+                pending_portal['u'] = portal
             else:
                 pending_mac['m'] = macs[0]            # MAC قبل الهوست → انتظر رابطاً لاحقاً
             continue                                   # سطر فيه MAC بلا باسورد لا يُعامل كـ Xtream
@@ -498,17 +620,42 @@ def extract(text):
                 if BARE_HOST_RE.match(v):
                     bare_hosts.append('http://' + v.lower().rstrip('/'))
                     rest = rest.replace(mh.group(0), ' ')
-        mu = RE_USER.search(rest)
-        mp = RE_PASS.search(rest)
+        mu = RE_USER.search(rest) or RE_U1.match(rest)
+        mp = RE_PASS.search(rest) or RE_P1.match(rest)
         if mu:
-            p_user(_tok(mu.group(1)))
+            p_user(_qval(mu, rest))
         if mp:
-            p_pass(_tok(mp.group(1)))
-        if has_url and not has_label and not (mu or mp) and bare_hosts:
-            toks = [t for t in re.split(r'[\s|,;]+', rest.strip(' \t|,;')) if t]
-            if len(toks) == 2 and all(':' not in t and len(t) >= 2 for t in toks):
-                p_user(_tok(toks[0]))
-                p_pass(_tok(toks[1]))
+            v = _qval(mp, rest)
+            tail = rest[mp.end(1):]
+            if v and tail[:1] in (',', ';', '|') and tail[1:2].strip() and re.match(r'^\W*' + LBL_PASS, rest, re.I) \
+                    and not re.search(r'[\s:=]', tail.strip()) and not re.match(r'^[,;|]+\d{1,4}[./-]\d', tail):
+                v = _tok(v + tail.strip())            # كلمة مرور فيها فاصلة، والسطر كله لها
+            p_pass(v)
+        toks = [t for t in (_tok(x) for x in re.split(r'[\s|,;]+', rest)) if t]
+        if not has_label and not (mu or mp) and not macs:
+            if has_url and bare_hosts and len(toks) == 2 and all(':' not in t and len(t) >= 2 for t in toks):
+                h0 = bare_hosts[0]                    # http://host user pass — سجل كامل في سطر واحد
+                add(h0, toks[0], toks[1])
+                st.update(host=h0, last=h0, user=None, fresh=False)
+                st['pass'] = None
+                continue
+            elif not has_url and not bare_hosts and len(toks) == 3 and ':' in toks[0] and BARE_HOST_RE.match(toks[0]) \
+                    and all(':' not in t and len(t) >= 2 for t in toks[1:]):
+                bare_hosts.append('http://' + toks[0].lower().rstrip('/'))      # host:port user pass
+                p_user(toks[1])
+                p_pass(toks[2])
+            elif len(toks) == 1 and not BARE_HOST_RE.match(toks[0]) and (bare_hosts or prev_combo):
+                mc = RE_COMBO.match(toks[0])          # user:pass بعد العنوان أو في سطر مستقل
+                if mc and not _NOT_USER.match(mc.group(1)) and not _NOT_PASS.match(mc.group(2)):
+                    h0 = bare_hosts[0] if bare_hosts else (st['host'] or st['last'])
+                    if h0:
+                        add(h0, mc.group(1), mc.group(2))
+                        st['last'] = h0
+                        combo_ok = True
+                        if bare_hosts:
+                            st['host'], st['fresh'] = h0, True
+                            continue
+                        continue
         if not bare_hosts and not has_url and not (mu or mp):
             # سطر فيه عنوان بلا بروتوكول وبلا كلمة Host (مثل tr.babo01.com:8080) → اعتبره هوست
             tok = rest.strip().strip('\'"`*<>').strip()
@@ -516,6 +663,20 @@ def extract(text):
                 bare_hosts.append('http://' + tok.lower().rstrip('/'))
         for h in bare_hosts:                   # الهوست يُعالَج أخيراً ليُكمل السجل
             p_host(h)
+        only_host = len(bare_hosts) == 1 and not (mu or mp) and (not toks or (len(toks) == 1 and (
+            BARE_HOST_RE.match(toks[0]) or RE_HOST.search(line) or not re.search(r'\w', toks[0])))) and not st['user']
+        if only_host:
+            combo_ok = True
+            # ثلاثة أسطر بلا تسميات: عنوان ثم مستخدم ثم كلمة مرور
+            rest_i = [j for j in range(i + 1, min(len(clines), i + 4)) if clines[j]][:2]
+            if len(rest_i) == 2 and rest_i[1] == rest_i[0] + 1:
+                u1, p1 = _single(rest_i[0]), _single(rest_i[1])
+                nx = clines[rest_i[1] + 1] if rest_i[1] + 1 < len(clines) else ''
+                bounded = not nx or bool(URL_RE.search(nx) or BARE_HOST_RE.match(nx) or RE_HOST.search(nx))
+                if u1 and p1 and (bounded or re.search(r'\d', u1 + p1)):
+                    add(bare_hosts[0], u1, p1)
+                    st['last'], st['host'], st['fresh'] = bare_hosts[0], None, False
+                    skip = rest_i[1] - i
 
     # إغلاق آخر سجل (حالة كتابة الهوست مرة واحدة لعدة مستخدمين)
     if st['user'] and st['pass']:
@@ -767,10 +928,7 @@ def _opener_for(proxy):
     op = _OP_CACHE.get(proxy)
     if op:
         return op
-    try:
-        op = _build_opener(proxy)
-    except Exception:
-        return _OPENER
+    op = _build_opener(proxy)          # صيغة غير مدعومة ⇒ خطأ واضح، ولا نتصل مباشرة بعنوان المستخدم الحقيقي
     _OP_CACHE[proxy] = op
     return op
 
@@ -822,41 +980,103 @@ _STALKER_UA = ('Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, 
                'MAG200 stbapp ver: 2 rev: 250 Safari/533.3')
 
 
+def _st_candidates(portal):
+    """مسارات البوابة المحتملة: ما كتبه المستخدم إن كان ملف php، ثم المسارات المعروفة لنفس العنوان."""
+    base = portal.strip()
+    base = base if base.lower().startswith('http') else 'http://' + base
+    p = urllib.parse.urlsplit(base)
+    root = f'{p.scheme}://{p.netloc}'
+    path = p.path.rstrip('/')
+    out = []
+    if path.lower().endswith('.php'):
+        out.append(base)
+        path = path.rsplit('/', 1)[0]
+        if path.lower().endswith('/server'):
+            path = path[:-7]
+    if path.lower().endswith('/c'):                       # /c/ هي صفحة الجهاز، والواجهة بجوارها
+        path = path[:-2]
+    if path:
+        out += [root + path + '/portal.php', root + path + '/server/load.php']
+    out += [root + '/portal.php', root + '/stalker_portal/server/load.php', root + '/server/load.php', base]
+    return list(dict.fromkeys(out))
+
+
+_ST_EP = {}              # رابط البوابة كما كتبه المستخدم -> المسار الذي نجح فعلاً
+
+
+def _st_get(url, portal, mac, op, token=None, timeout=15, limit=12_000_000):
+    h = {'User-Agent': _cur_ua() or _STALKER_UA, 'Accept': '*/*',
+         'Cookie': f'mac={mac}; stb_lang=en; timezone=America/New_York',
+         'X-User-Agent': 'Model: MAG250; Link: WiFi', 'Referer': portal}
+    if token:
+        h['Authorization'] = 'Bearer ' + token
+    t0 = time.time()
+    with op.open(urllib.request.Request(url, headers=h), timeout=timeout) as resp:
+        return resp.read(limit), int((time.time() - t0) * 1000)
+
+
+def _st_handshake(portal, mac, op, timeout):
+    """مصافحة مع أول مسار يرد كبوابة. يرجع (المسار، الرمز، زمن الاستجابة) أو يرفع أوضح خطأ."""
+    ref = portal if portal.lower().startswith('http') else 'http://' + portal
+    cands = _st_candidates(portal)
+    known = _ST_EP.get(portal)
+    if known:
+        cands = [known] + [c for c in cands if c != known]
+    err, no_token = None, None
+    for url in cands:
+        try:
+            data, ms = _st_get(url + ('&' if '?' in url else '?') + 'type=stb&action=handshake&token=&JsHttpRequest=1-xml',
+                               ref, mac, op, None, timeout, 300_000)
+        except urllib.error.HTTPError as e:                # هذا المسار غير موجود أو مرفوض — جرّب التالي
+            if err is None or (err.code == 404 and e.code != 404):
+                err = e
+            continue
+        try:
+            j = json.loads(data.decode('utf-8', 'replace').strip() or 'null')
+        except ValueError:
+            continue                                       # صفحة ويب وليست واجهة البوابة
+        if not isinstance(j, dict) or 'js' not in j:
+            continue
+        js = j.get('js')
+        tok = js.get('token') if isinstance(js, dict) else None
+        if tok:
+            _ST_EP[portal] = url
+            return url, tok, ms
+        no_token = no_token or (url, None, ms)
+    if no_token:
+        return no_token
+    if err is not None:
+        raise err
+    raise RuntimeError('الرابط لا يرد كبوابة ستالكر — تأكد من العنوان')
+
+
 def check_stalker(portal, mac, timeout=DEFAULT_TIMEOUT, proxy=''):
     """فحص بوابة Stalker/MAC: مصافحة للحصول على رمز ثم جلب معلومات الحساب والانتهاء."""
     op = _opener_for(proxy)
     portal = portal.strip()
     mac = mac.strip().upper()
-    base = portal if portal.lower().startswith('http') else 'http://' + portal
-    sep = '&' if '?' in base else '?'
+    ref = portal if portal.lower().startswith('http') else 'http://' + portal
     r = _blank_result(type='stalker', host=portal, username=mac)
-
-    def g(url, token=None):
-        h = {'User-Agent': _cur_ua() or _STALKER_UA, 'Accept': '*/*',
-             'Cookie': f'mac={mac}; stb_lang=en; timezone=America/New_York',
-             'X-User-Agent': 'Model: MAG250; Link: WiFi', 'Referer': base}
-        if token:
-            h['Authorization'] = 'Bearer ' + token
-        t0 = time.time()
-        with op.open(urllib.request.Request(url, headers=h), timeout=timeout) as resp:
-            return resp.read(300000), int((time.time() - t0) * 1000)
-
     try:
-        data, ms = g(base + sep + 'type=stb&action=handshake&token=&JsHttpRequest=1-xml')
+        ep, token, ms = _st_handshake(portal, mac, op, timeout)
         r['ping_ms'] = ms
-        j = json.loads(data.decode('utf-8', 'replace').strip() or '{}')
-        token = (j.get('js') or {}).get('token') if isinstance(j, dict) else None
+        r['base'] = ep
         if not token:
             r['state'] = 'invalid'
             r['message'] = 'البوابة لم تُرجع رمز دخول (MAC غير صالح أو محظور)'
             return r
+        q = ep + ('&' if '?' in ep else '?')
         try:
-            g(base + sep + 'type=stb&action=get_profile&JsHttpRequest=1-xml', token)
+            _st_get(q + 'type=stb&action=get_profile&JsHttpRequest=1-xml', ref, mac, op, token, timeout, 300_000)
         except Exception:
             pass
-        d2, _ = g(base + sep + 'type=account_info&action=get_main_info&JsHttpRequest=1-xml', token)
-        ji = json.loads(d2.decode('utf-8', 'replace').strip() or '{}')
-        js = ji.get('js') or {} if isinstance(ji, dict) else {}
+        d2, _ = _st_get(q + 'type=account_info&action=get_main_info&JsHttpRequest=1-xml', ref, mac, op, token, timeout, 300_000)
+        try:
+            ji = json.loads(d2.decode('utf-8', 'replace').strip() or '{}')
+        except ValueError:
+            ji = {}
+        js = ji.get('js') if isinstance(ji, dict) else None
+        js = js if isinstance(js, dict) else {}
         end = js.get('end_date') or js.get('phone') or ''
         r['status'] = 'Active'
         ts = _parse_stalker_date(end)
@@ -876,6 +1096,9 @@ def check_stalker(portal, mac, timeout=DEFAULT_TIMEOUT, proxy=''):
     except urllib.error.HTTPError as e:
         r['state'] = 'invalid' if e.code in (401, 403, 404, 512) else 'error'
         r['message'] = _http_reason(e.code)
+    except RuntimeError as e:
+        r['state'] = 'error'
+        r['message'] = str(e)
     except Exception as e:
         r['state'] = 'offline'
         r['message'] = _net_reason(e)
@@ -1577,35 +1800,59 @@ def _looks_ts(buf):
     return False
 
 
-def _probe_sample(url, op, timeout, read_secs=4.0, max_bytes=700_000):
-    res = {'ok': False, 'ttfb': None, 'kbps': None, 'why': ''}
+def _probe_why(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return 'القناة غير متوفرة (404)' if e.code == 404 else _http_reason(e.code)
+    return _net_reason(e)
+
+
+def _err_kind(e):
+    """تصنيف سبب الفشل: busy = رفض أو انشغال مؤقت، slow = بطء، dead = القناة نفسها لا تبث."""
+    if isinstance(e, urllib.error.HTTPError):
+        return 'dead' if e.code in (400, 404, 405, 406, 410, 415) else 'busy'
+    return 'slow' if _net_reason(e) == 'انتهت مهلة الاتصال' else 'busy'
+
+
+def _probe_open(url, op, timeout, srv):
+    """يفتح الرابط. مع srv نستخدم طريقة المشغّل نفسها (يجرّب عدة هويات عند الرفض)."""
+    if srv is not None:
+        resp, err = open_upstream(url, srv, timeout=timeout)
+        if resp is None:
+            raise err
+        return resp
+    return op.open(urllib.request.Request(url, headers={'User-Agent': _cur_ua() or UA, 'Accept': '*/*', 'Connection': 'close'}),
+                   timeout=timeout)
+
+
+def _probe_sample(url, op, timeout, read_secs=4.0, max_bytes=700_000, srv=None):
+    res = {'ok': False, 'ttfb': None, 'kbps': None, 'why': '', 'kind': 'dead'}
     t0 = time.time()
     try:
-        resp = op.open(urllib.request.Request(url, headers={'User-Agent': _cur_ua() or UA, 'Accept': '*/*', 'Connection': 'close'}),
-                       timeout=timeout)
-    except urllib.error.HTTPError as e:
-        res['why'] = _http_reason(e.code)
-        return res
+        resp = _probe_open(url, op, timeout, srv)
     except Exception as e:
-        res['why'] = _net_reason(e)
+        res['why'] = _probe_why(e)
+        res['kind'] = _err_kind(e)
         return res
     try:
         ctype = (resp.headers.get('Content-Type') or '').lower()
         buf = bytearray()
         first = None
-        deadline = time.time() + read_secs
+        deadline = time.time() + max(read_secs, timeout)      # ينتظر أول دفعة حتى المهلة، ثم يقيس read_secs فقط
+        rd = getattr(resp, 'read1', None) or resp.read
         try:
             while len(buf) < max_bytes and time.time() < deadline:
-                chunk = resp.read(32768)
+                chunk = rd(32768)
                 if not chunk:
                     break
                 if first is None:
                     first = time.time()
                     res['ttfb'] = int((first - t0) * 1000)
+                    deadline = first + read_secs
                 buf += chunk
         except Exception as e:
             if first is None:
                 res['why'] = _net_reason(e)
+                res['kind'] = _err_kind(e)
                 return res
         if first is None:
             res['why'] = 'السيرفر لم يُرسل أي بيانات'
@@ -1631,20 +1878,20 @@ def _probe_sample(url, op, timeout, read_secs=4.0, max_bytes=700_000):
             pass
 
 
-def _probe_hls(url, op, timeout, depth=0):
+def _probe_hls(url, op, timeout, depth=0, srv=None):
     """قناة بصيغة m3u8: نقرأ القائمة ثم أول مقطع فيها ونتأكد أنه بث فعلي."""
-    res = {'ok': False, 'ttfb': None, 'kbps': None, 'why': ''}
+    res = {'ok': False, 'ttfb': None, 'kbps': None, 'why': '', 'kind': 'dead'}
     t0 = time.time()
     try:
-        resp = op.open(urllib.request.Request(url, headers={'User-Agent': _cur_ua() or UA, 'Accept': '*/*', 'Connection': 'close'}), timeout=timeout)
-        final = resp.geturl() or url
-        txt = resp.read(400_000).decode('utf-8', 'replace')
-        resp.close()
-    except urllib.error.HTTPError as e:
-        res['why'] = _http_reason(e.code)
-        return res
+        resp = _probe_open(url, op, timeout, srv)
+        try:
+            final = resp.geturl() or url
+            txt = resp.read(400_000).decode('utf-8', 'replace')
+        finally:
+            resp.close()
     except Exception as e:
-        res['why'] = _net_reason(e)
+        res['why'] = _probe_why(e)
+        res['kind'] = _err_kind(e)
         return res
     res['ttfb'] = int((time.time() - t0) * 1000)
     if not txt.lstrip().startswith('#EXTM3U'):
@@ -1654,30 +1901,57 @@ def _probe_hls(url, op, timeout, depth=0):
     if not uris:
         res['why'] = 'قائمة m3u8 فارغة'
         return res
-    nxt = urllib.parse.urljoin(final, uris[0] if '#EXT-X-STREAM-INF' not in txt else uris[0])
+    nxt = urllib.parse.urljoin(final, uris[0])
     if '#EXT-X-STREAM-INF' in txt and depth < 2:                  # قائمة جودات — ننزل لأول جودة
-        r2 = _probe_hls(nxt, op, timeout, depth + 1)
+        r2 = _probe_hls(nxt, op, timeout, depth + 1, srv)
         if r2['ttfb'] is None:
             r2['ttfb'] = res['ttfb']
         return r2
-    seg = _probe_sample(nxt, op, timeout, read_secs=3.0, max_bytes=600_000)
+    seg = _probe_sample(nxt, op, timeout, read_secs=3.0, max_bytes=600_000, srv=srv)
     if not seg['ok'] and seg['kbps'] and seg['kbps'] > 0 and seg['why'].startswith('محتوى غير معروف'):
         seg['ok'] = True                                          # مقطع fMP4/AAC — بيانات تصل فعلاً
+        seg['why'] = ''
     seg['ttfb'] = res['ttfb']
     return seg
 
 
-_BLOCK_WHY = ('401', '403', '429', '458', '509', 'اتصالات', 'مرفوض', 'محظور', 'حد ')
+_DIVIDER_RE = re.compile(r'(?:#{2,}|={3,}|-{3,}|\*{3,}|_{3,}|~{3,}|•{2,}|▬|━|═)')     # صفوف عناوين داخل القائمة وليست قنوات
 
 
-def deep_check(host, user, pw, timeout=DEFAULT_TIMEOUT, proxy='', samples=3):
-    """يجرّب بث 2-3 قنوات عشوائية فعلياً ويقيس جودة البث (قناة واحدة في كل مرة لاحترام حد الاتصالات)."""
+def _is_channel(c):
+    return isinstance(c, dict) and c.get('stream_id') is not None and not _DIVIDER_RE.search(str(c.get('name') or ''))
+
+
+def _pick_preferred(chans, terms, n=3):
+    """قنوات المستخدم المفضلة للاختبار: قناة لكل اسم بالتناوب حتى n قنوات."""
+    groups = []
+    for t in terms:
+        k = _norm(t)
+        g = [c for c in chans if len(k) >= 2 and k in _norm(c.get('name'))]
+        g.sort(key=lambda c: len(str(c.get('name') or '')))        # الاسم الأقرب أولاً
+        if g:
+            groups.append(g)
+    out, seen, i = [], set(), 0
+    while len(out) < n and any(i < len(g) for g in groups):
+        for g in groups:
+            if i < len(g) and str(g[i]['stream_id']) not in seen and len(out) < n:
+                seen.add(str(g[i]['stream_id']))
+                out.append(g[i])
+        i += 1
+    return out
+
+
+def deep_check(host, user, pw, timeout=DEFAULT_TIMEOUT, proxy='', samples=5, prefer=None):
+    """يجرّب بث قنوات فعلياً (قنوات المستخدم المحددة أولاً ثم عشوائية) ويقيس جودة البث، بطريقة المشغّل نفسها.
+    قناة واحدة في كل مرة لاحترام حد الاتصالات، ويتوقف بعد نجاح قناتين."""
     base = host.rstrip('/')
     op = _opener_for(proxy)
     qs = urllib.parse.urlencode({'username': user, 'password': pw})
     out = {'quality': 'none', 'ok': 0, 'total': 0, 'ttfb_ms': None, 'kbps': None, 'samples': [], 'message': ''}
     fmts = ['ts', 'm3u8']
-    samples = max(samples, 5)          # قنوات أكثر — بعض القنوات متوقفة دائماً
+    prefer = [t.strip() for t in (re.split(r'[,،;\n]+', prefer) if isinstance(prefer, str) else (prefer or [])) if t.strip()]
+    srv = {'proxy': proxy, 'ua': _cur_ua()}
+    pause = 0.5
     with _deep_lock(base.lower() + '|' + user):
         try:
             _, d, _ = _get(f"{base}/player_api.php?{qs}", timeout, opener=op)
@@ -1687,58 +1961,97 @@ def deep_check(host, user, pw, timeout=DEFAULT_TIMEOUT, proxy='', samples=3):
             if fm:
                 fmts = [f for f in ('ts', 'm3u8') if f in fm] or ['ts', 'm3u8']
             ac, mc = _int(ui.get('active_cons')), _int(ui.get('max_connections'))
+            if mc == 1:
+                pause = 1.2                                # امنح السيرفر وقتاً ليغلق الاتصال السابق
             if mc and ac is not None and ac >= mc:
                 out['quality'] = 'unknown'
                 out['message'] = 'كل الاتصالات مستخدمة حالياً — تم تخطي فحص البث لتجنب قطع المشاهدة'
                 return out
         except Exception:
             pass
-        picks = []
-        try:
-            cats = _xt(base, qs, 'get_live_categories', timeout, 5_000_000, op)
-            ids = [str(c.get('category_id')) for c in cats if isinstance(c, dict) and c.get('category_id') is not None]
-            random.shuffle(ids)
-            for cid in ids[:10]:
-                if len(picks) >= samples:
-                    break
-                try:
-                    arr = _xt(base, qs, 'get_live_streams', timeout, 6_000_000, op, extra=f'&category_id={cid}')
-                except Exception:
-                    continue
-                arr = [c for c in arr if isinstance(c, dict) and c.get('stream_id') is not None] if isinstance(arr, list) else []
-                if arr:
-                    picks.append(random.choice(arr))
-        except Exception:
-            pass
-        if not picks:
+        picks, pref_n, list_err = [], 0, None
+        if prefer:
             try:
                 arr = _xt(base, qs, 'get_live_streams', max(timeout, 30), 60_000_000, op)
-                arr = [c for c in arr if isinstance(c, dict) and c.get('stream_id') is not None] if isinstance(arr, list) else []
+                arr = [c for c in arr if _is_channel(c)] if isinstance(arr, list) else []
+                picks = _pick_preferred(arr, prefer)
+                pref_n = len(picks)
+                got = {str(c['stream_id']) for c in picks}
+                rest = [c for c in arr if str(c['stream_id']) not in got]
+                picks += random.sample(rest, min(len(rest), max(0, samples - pref_n)))
+            except Exception as e:
+                list_err = e
+        if not picks:
+            try:
+                cats = _xt(base, qs, 'get_live_categories', timeout, 5_000_000, op)
+                ids = [str(c.get('category_id')) for c in cats if isinstance(c, dict) and c.get('category_id') is not None]
+                random.shuffle(ids)
+                extra, got = [], set()
+                for cid in ids[:10]:
+                    if len(picks) >= samples:
+                        break
+                    try:
+                        arr = _xt(base, qs, 'get_live_streams', timeout, 6_000_000, op, extra=f'&category_id={cid}')
+                    except Exception:
+                        continue
+                    arr = [c for c in arr if _is_channel(c)] if isinstance(arr, list) else []
+                    arr = [c for c in arr if str(c['stream_id']) not in got]
+                    if arr:
+                        random.shuffle(arr)
+                        picks.append(arr[0])
+                        got.add(str(arr[0]['stream_id']))
+                        extra += arr[1:samples]
+                extra = list({str(c['stream_id']): c for c in extra if str(c['stream_id']) not in got}.values())
+                random.shuffle(extra)
+                picks += extra[:max(0, samples - len(picks))]      # تصنيفات قليلة: أكمل العدد من نفسها
+            except Exception:
+                pass
+        if not picks and not prefer:
+            try:
+                arr = _xt(base, qs, 'get_live_streams', max(timeout, 30), 60_000_000, op)
+                arr = [c for c in arr if _is_channel(c)] if isinstance(arr, list) else []
                 random.shuffle(arr)
                 picks = arr[:samples]
             except Exception as e:
-                out['message'] = 'تعذّر جلب قائمة القنوات: ' + _net_reason(e)
-                return out
+                list_err = e
         if not picks:
-            out['message'] = 'لا توجد قنوات مباشرة على هذا الحساب'
+            if list_err is not None:                       # لم نصل إلى القائمة أصلاً — لا نحكم على البث
+                out['quality'] = 'unknown'
+                out['message'] = 'تعذّر جلب قائمة القنوات: ' + _net_reason(list_err)
+            else:
+                out['message'] = 'لا توجد قنوات مباشرة على هذا الحساب'
             return out
-        good = 0
-        for c in picks[:samples]:
-            r = None
-            for ext in fmts:                       # ts ثم m3u8 — كما يفعل المشغل
+        good = busy = 0
+        t_end = time.time() + max(75, timeout * 4)
+        for i, c in enumerate(picks[:samples]):
+            fails, r = [], None
+            for ext in fmts:                               # ts ثم m3u8 — كما يفعل المشغل
                 url = _direct_url(base, user, pw, c['stream_id'], ext, 'live')
-                r = _probe_hls(url, op, min(timeout, 15)) if ext == 'm3u8' else _probe_sample(url, op, min(timeout, 15))
+                tmo = min(max(timeout, 12), 20)
+                r = _probe_hls(url, op, tmo, srv=srv) if ext == 'm3u8' else _probe_sample(url, op, tmo, srv=srv)
                 r['fmt'] = ext
                 if r['ok']:
                     break
-                time.sleep(0.4)
+                fails.append(r)
+                time.sleep(pause)
+                if r['kind'] == 'slow':                    # الصيغة الثانية ستنتظر المهلة نفسها
+                    break
+            if not r['ok']:                                # احفظ أهم سبب: الرفض المؤقت أهم من «غير موجود»
+                r = next((x for k in ('busy', 'slow', 'dead') for x in fails if x['kind'] == k), r)
             r['name'] = str(c.get('name') or c['stream_id'])[:60]
+            r['pref'] = i < pref_n
             out['samples'].append(r)
             if r['ok']:
                 good += 1
                 if good >= 2:
                     break
-            time.sleep(0.4)
+            elif r['kind'] == 'busy':
+                busy += 1
+                if busy >= 3 and not good:                 # السيرفر يرفض — لا داعي للإلحاح
+                    break
+            if time.time() > t_end:
+                break
+            time.sleep(pause)
     tot = len(out['samples'])
     oks = [x for x in out['samples'] if x['ok']]
     out['total'], out['ok'] = tot, len(oks)
@@ -1755,14 +2068,19 @@ def deep_check(host, user, pw, timeout=DEFAULT_TIMEOUT, proxy='', samples=3):
             out['quality'] = 'weak'
         out['message'] = f"{len(oks)} من {tot} قنوات تبث فعلاً"
     else:
-        whys = [x.get('why') or '' for x in out['samples']]
-        if whys and all(any(k in w for k in _BLOCK_WHY) for w in whys):
+        kinds = [x['kind'] for x in out['samples']]
+        why = next((x['why'] for k in ('busy', 'slow', 'dead') for x in out['samples'] if x['kind'] == k), '')
+        if 'busy' in kinds:
             out['quality'] = 'unknown'
-            out['message'] = 'السيرفر رفض فحص البث مؤقتاً (' + whys[0] + ') — جرّب التشغيل مباشرة'
+            out['message'] = 'السيرفر رفض فحص البث أو كان مشغولاً (' + why + ') — جرّب التشغيل مباشرة'
+        elif kinds.count('slow') * 2 >= len(kinds):
+            out['quality'] = 'unknown'
+            out['message'] = 'السيرفر بطيء جداً في بدء البث — جرّب التشغيل مباشرة'
         else:
-            out['message'] = (whys[0] if whys else '') or 'لا توجد قناة تبث'
-            if len(set(whys)) > 1:
-                out['message'] = f'لم تبث أي من {tot} قنوات مجرّبة — ' + whys[0]
+            out['message'] = f'لم تبث أي من {tot} قنوات مجرّبة — ' + (why or 'لا توجد قناة تبث')
+    if prefer:
+        out['message'] += f' (منها {sum(1 for x in out["samples"] if x.get("pref"))} من قنواتك المحددة)' if pref_n \
+            else ' (قنواتك المحددة غير موجودة على هذا السيرفر)'
     return out
 
 
@@ -1826,22 +2144,11 @@ def get_details(host, user, pw, timeout=DEFAULT_TIMEOUT, proxy=''):
 
 
 # ---------------- Stalker: جلب القنوات وروابط البث ----------------
-def _st_base(portal):
-    base = portal.strip()
-    base = base if base.lower().startswith('http') else 'http://' + base
-    return base, ('&' if '?' in base else '?')
-
-
 def _st_req(portal, mac, qs, token=None, timeout=15, proxy=''):
-    op = _opener_for(proxy)
-    base, sep = _st_base(portal)
-    h = {'User-Agent': _cur_ua() or _STALKER_UA, 'Accept': '*/*',
-         'Cookie': f'mac={mac}; stb_lang=en; timezone=America/New_York',
-         'X-User-Agent': 'Model: MAG250; Link: WiFi', 'Referer': base}
-    if token:
-        h['Authorization'] = 'Bearer ' + token
-    with op.open(urllib.request.Request(base + sep + qs, headers=h), timeout=timeout) as resp:
-        return json.loads(resp.read(12_000_000).decode('utf-8', 'replace').strip() or '{}')
+    ep = _ST_EP.get(portal.strip()) or _st_candidates(portal)[0]
+    ref = portal if portal.lower().startswith('http') else 'http://' + portal
+    data, _ = _st_get(ep + ('&' if '?' in ep else '?') + qs, ref, mac, _opener_for(proxy), token, timeout)
+    return json.loads(data.decode('utf-8', 'replace').strip() or '{}')
 
 
 _ST_TOK = {}
@@ -1852,8 +2159,7 @@ def _st_token(portal, mac, proxy='', timeout=15, force=False):
     c = _ST_TOK.get(k)
     if c and not force and time.time() - c[1] < 480:
         return c[0]
-    j = _st_req(portal, mac, 'type=stb&action=handshake&token=&JsHttpRequest=1-xml', None, timeout, proxy)
-    tok = (j.get('js') or {}).get('token') if isinstance(j, dict) else None
+    _, tok, _ = _st_handshake(portal.strip(), mac, _opener_for(proxy), timeout)
     if not tok:
         raise RuntimeError('المصافحة فشلت — MAC غير صالح أو محظور')
     try:
@@ -2561,7 +2867,10 @@ def rewrite_hls(text, base_url, wrap):
 
 
 def open_upstream(url, srv, rng=None, timeout=20):
-    op = _opener_for(srv.get('proxy', ''))
+    try:
+        op = _opener_for(srv.get('proxy', ''))
+    except Exception as e:
+        return None, e
     err = None
     for ua in [x for x in (srv.get('ua') or _cur_ua(),) if x] + [UA, 'Mozilla/5.0', '']:
         headers = {'Accept': '*/*', 'Connection': 'close'}
@@ -2776,7 +3085,7 @@ body.nfs #pvVideo{width:100vw;height:100vh;max-height:100vh;border-radius:0}
 .chg{display:inline-block;font-size:11px;border-radius:6px;padding:0 5px;margin-top:3px}
 .chg.bad{background:#4c1414;color:#fca5a5}.chg.ok{background:#123d24;color:#86efac}.chg.info{background:#16325c;color:#93c5fd}
 .q-excellent{background:#123d24;color:#86efac}.q-good{background:#233d17;color:#bef264}.q-weak{background:#4a3208;color:#fcd34d}
-.q-none{background:#4c1414;color:#fca5a5}.q-unk{background:#334155;color:#cbd5e1}.q-unknown{background:#26313d;color:var(--mute)}
+.q-none{background:#4c1414;color:#fca5a5}.q-unk{background:#334155;color:#cbd5e1}.q-conf{background:#0f3d2e;color:#6ee7b7;border:1px solid #16a34a}.q-unknown{background:#26313d;color:var(--mute)}
 .score{font-weight:700}
 .ordin{width:38px;padding:2px 3px;text-align:center;font-size:12px;margin-inline-start:3px;background:#0a0e12;border:1px solid var(--line);border-radius:5px;color:var(--text)}
 .ordin:focus{border-color:var(--acc);outline:none}
@@ -2958,6 +3267,7 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
     <button class="sec" id="bkAutoAdult" title="إلغاء العلامة اليدوية وإعادة فحص محتوى الكبار تلقائياً">🔞 فحص تلقائي</button>
     <button class="sec" id="bkVpnOn">🛡️ إضافة VPN</button>
     <button class="sec" id="bkVpnOff">🛡️ إزالة VPN</button>
+    <button class="sec" id="bkOk" title="علامة يدوية أن بث السيرفر يعمل، ولا يغيّرها الفحص — اضغط مرة أخرى لإلغائها">✅ مؤكد أنه يعمل</button>
     <button class="danger" id="bkDel">🗑 حذف المحدد</button>
     <button class="sec" id="bkClear">إلغاء التحديد</button>
   </div>
@@ -3098,6 +3408,7 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
       <div class="fld"><label>فحص دوري تلقائي كل (ساعات، 0 = متوقف)</label><input type="number" id="sAuto" min="0" max="168"></div>
     </div>
     <label class="opt"><input type="checkbox" id="sDeep"> تفعيل الفحص العميق افتراضياً</label>
+    <div class="fld"><label>قنوات اختبار الفحص العميق (أسماء مفصولة بفاصلة، والباقي عشوائي)</label><input type="text" id="sTestCh" placeholder="beIN Sports 1، MBC 1، SSC 1"></div>
     <label class="opt"><input type="checkbox" id="sCount"> تفعيل عدّ القنوات افتراضياً</label>
     <label class="opt"><input type="checkbox" id="sNoport"> تجاهل المنفذ (بعد :) عند حذف المكرر</label>
     <label class="opt"><input type="checkbox" id="sUaAuto"> عند رفض السيرفر للاتصال: جرّب هويات مشغّل أخرى تلقائياً واحفظ الناجحة</label>
@@ -3163,11 +3474,31 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const hasPort = h => /:\d+\/?$/.test(String(h||''));
 const stripPort = h => String(h||'').toLowerCase().replace(/\/+$/,'').replace(/:\d+$/,'');
 function keyHost(h){ try{ return (document.getElementById('noport') && document.getElementById('noport').checked) ? stripPort(h) : String(h||'').toLowerCase().replace(/\/+$/,''); }catch(e){ return stripPort(h); } }
-const key = a => {
-  if(a.type==='stalker') return 'stalker|'+keyHost(a.portal||a.host)+'|'+String(a.mac||a.username||'').toUpperCase();
+const keyWith = (a, hf) => {
+  if(a.type==='stalker') return 'stalker|'+hf(a.portal||a.host)+'|'+String(a.mac||a.username||'').toUpperCase();
   if(a.type==='m3u') return 'm3u|'+String(a.m3uurl||a.host||'').toLowerCase().replace(/\/+$/,'');
-  return keyHost(a.host)+'|'+(a.username||'')+'|'+(a.password||'');
+  return hf(a.host)+'|'+(a.username||'')+'|'+(a.password||'');
 };
+const key = a => keyWith(a, keyHost);
+const fullHost = h => String(h||'').toLowerCase().replace(/\/+$/,'');
+const favKey = r => keyWith(r, fullHost);                       // مفتاح المفضلة ثابت: لا يتأثر بخيار «تجاهل المنفذ»
+function moveFavKey(ok, nk, copy){
+  if(ok===nk) return;
+  ['favs','recents'].forEach(n => { const o = UI[n]; if(o && o[ok] && !o[nk]){ o[nk] = copy ? JSON.parse(JSON.stringify(o[ok])) : o[ok]; if(!copy) delete o[ok]; } });
+  const R = UI.resume||{}; Object.keys(R).forEach(k => { if(k.startsWith(ok+'|')){ const n = nk+k.slice(ok.length); if(!(n in R)) R[n] = R[k]; if(!copy) delete R[k]; } });
+}
+function migrateFavs(r){                                        // مفضلة محفوظة من إصدارات سابقة بلا منفذ
+  const nk = favKey(r), ok = keyWith(r, stripPort);
+  moveFavKey(ok, nk, rows.some(x => x!==r && keyWith(x, stripPort)===ok && favKey(x)!==nk));
+}
+// العنوان الذي نجح فعلاً في آخر فحص (مثلاً https بدل http) — يستخدمه المشغّل وكل الأدوات
+const hostOf = r => {
+  const b = typeof r.base==='string' ? r.base : '';
+  if((r.type||'xtream')!=='xtream' || !b || b===r.host) return r.host;
+  try{ return new URL(b).hostname===new URL(r.host).hostname ? b.replace(/\/+$/,'') : r.host; }catch(e){ return r.host; }
+};
+// جودة البث المعروضة: تأكيد المستخدم أولاً ثم نتيجة الفحص
+const qOf = r => (r.qOk===true && ['ok','pending'].includes(grp(r.state))) ? 'confirmed' : r.quality;
 const msg = t => $('#msg').textContent = t || ' ';
 function toast(t, label, fn, ms){
   const el=$('#toast'); el.textContent=t; el.classList.add('on');
@@ -3205,11 +3536,11 @@ function scoreOf(r){
   if(r.ping_ms!=null) s += r.ping_ms<400 ? 10 : r.ping_ms<1000 ? 5 : 0;
   if(r.max_cons!=null){ if(r.max_cons>=2) s += 5; if((r.max_cons - (r.active_cons||0))>0) s += 5; }
   if(r.channels) s += 5;
-  const q = r.quality;
-  if(q==='excellent') s += 15; else if(q==='good') s += 8; else if(q==='none') s -= 30;
+  const q = qOf(r);
+  if(q==='excellent') s += 15; else if(q==='good' || q==='confirmed') s += 8; else if(q==='none') s -= 30;
   return Math.max(0, Math.min(100, s));
 }
-const QL = {excellent:['ممتازة','q-excellent'], good:['جيدة','q-good'], weak:['ضعيفة','q-weak'], none:['لا بث','q-none'], unknown:['غير محدد','q-unk']};
+const QL = {confirmed:['مؤكد ✓','q-conf'], excellent:['ممتازة','q-excellent'], good:['جيدة','q-good'], weak:['ضعيفة','q-weak'], none:['لا بث','q-none'], unknown:['غير محدد','q-unk']};
 function changeBadge(r){
   const p = r.prev; if(!p) return '';
   const was = grp(p.s), now = grp(r.state), out = [];
@@ -3258,8 +3589,8 @@ function cellHtml(c, r, i){
     case 'ping': return `<td class="ltr">${r.ping_ms!=null ? esc(r.ping_ms)+' ms' : '—'}</td>`;
     case 'q': {
       if(r.deepBusy) return '<td class="small">⏳</td>';
-      const q = QL[r.quality]; if(!q) return '<td>—</td>';
-      return `<td><span class="b ${q[1]}" title="${esc(r.deepMsg||'')}">${q[0]}</span>${r.kbps?`<div class="small ltr">${esc(r.kbps)} kbps</div>`:''}</td>`;
+      const q = QL[qOf(r)]; if(!q) return '<td>—</td>';
+      return `<td><span class="b ${q[1]}" title="${esc((q===QL.confirmed ? 'أكّدت يدوياً أن بثه يعمل\n' : '') + (r.deepMsg||''))}">${q[0]}</span>${r.kbps?`<div class="small ltr">${esc(r.kbps)} kbps</div>`:''}</td>`;
     }
     case 'score': { const s = scoreOf(r); return `<td class="score" style="color:${s==null?'var(--mute)':s>=75?'var(--ok)':s>=50?'var(--warn)':'var(--bad)'}">${s==null?'—':s}</td>`; }
     case 'chs': {
@@ -3318,7 +3649,7 @@ const FCOL = {
   days: bucketDays,
   conn: r => r.max_cons!=null ? 'حد '+r.max_cons : '—',
   ping: r => r.ping_ms==null ? '—' : r.ping_ms<400 ? 'أقل من 400 ms' : r.ping_ms<1000 ? '400–1000 ms' : r.ping_ms<3000 ? '1–3 ث' : 'أكثر من 3 ث',
-  q: r => (QL[r.quality]||['—'])[0],
+  q: r => (QL[qOf(r)]||['—'])[0],
   score: r => { const v = scoreOf(r); return v==null ? '—' : v>=75 ? '75–100' : v>=50 ? '50–74' : 'أقل من 50'; },
   note: r => (r.note||'').trim() || '— بدون',
   chs: r => !r.chs ? '—' : r.chs.error ? 'تعذّر' : r.chs.count>0 ? (r.chs.verified && r.chs.verified.ok ? 'يحتوي ✅ يبث' : 'يحتوي') : 'لا يحتوي',
@@ -3346,7 +3677,7 @@ function openFMenu(col, btn){
   $('#fmOk').onclick = () => {
     const all = [...m.querySelectorAll('.fmv')], on = all.filter(x => x.checked).map(x => x.value);
     UI.colf = UI.colf || {};
-    if(on.length===all.length) delete UI.colf[col]; else UI.colf[col] = on;
+    if(on.length===all.length) delete UI.colf[col]; else UI.colf[col] = on; dropHiddenSel();
     closeFMenu(); render();
   };
   $('#fmClr').onclick = () => { if(UI.colf) delete UI.colf[col]; closeFMenu(); render(); };
@@ -3396,7 +3727,9 @@ function sortList(list){
   else if(s==='chs') list.sort((a,b)=>((b.chs&&b.chs.count)||0)-((a.chs&&a.chs.count)||0));
   return list;
 }
-const selected = () => rows.filter(r => r.sel);
+// المحدد = المحدد الظاهر فقط. البحث وتغيّر الحالة يخفيان التحديد مؤقتاً، وتغيير الفلتر يلغيه عمّا لا ينطبق عليه
+const selected = () => { if(!rows.some(r => r.sel)) return []; const vs = new Set(visible()); return rows.filter(r => r.sel && vs.has(r)); };
+function dropHiddenSel(){ const vs = new Set(visible()); rows.forEach(r => { if(r.sel && !vs.has(r)) r.sel = false; }); }
 function renderStats(){
   const c = {all:rows.length, ok:0, expired:0, bad:0, offline:0, pending:0, viaproxy:0, soon7:0, soon30:0, chmatch:0, adult:0, dups:0};
   rows.forEach(r => { c[grp(r.state)]++; if(vpnShown(r)) c.viaproxy++; if(r.chs && r.chs.count>0) c.chmatch++; if(r.adult && r.adult.adult) c.adult++; if(dupInfo[r.id]) c.dups++;
@@ -3412,7 +3745,6 @@ function render(){
   computeDup();
   renderHead();
   const list = visible();
-  { const vs = new Set(list); rows.forEach(r => { if(r.sel && !vs.has(r)) r.sel = false; }); }   // التحديد يقتصر على ما يظهر في الفلتر الحالي
   if(filter === 'dups'){                                   // عناوين المجموعات مع أزرار الاختيار السريع
     const n = shownCols().length; let last = null, html = '';
     list.forEach((r,i) => {
@@ -3470,7 +3802,7 @@ function checkPayload(r, extra){
   let p;
   if(r.type==='stalker') p = {type:'stalker', portal:r.portal||r.host, mac:r.mac||r.username};
   else if(r.type==='m3u') p = {type:'m3u', url:r.m3uurl||r.host};
-  else p = {host:r.host, username:r.username, password:r.password};
+  else p = {host:hostOf(r), username:r.username, password:r.password};
   if(proxyOf(r)) p.proxy = proxyOf(r);
   if(r.ua) p.ua = r.ua;
   return Object.assign(p, extra||{});
@@ -3509,30 +3841,43 @@ async function doExtract(){
 function restoreStopped(list){            // ما كان قيد الفحص لحظة الإيقاف يعود لحالته السابقة
   list.forEach(r => { if(r.state==='checking'){ const p = r._prev || {}; r.state = p.state && p.state!=='checking' ? p.state : 'pending'; r.message = p.message || 'أُوقف الفحص'; } r.deepBusy = false; delete r._prev; });
 }
+// يجرّب الاتصال المباشر أولاً، ثم البروكسي الذي نجح سابقاً. إن توقف البروكسي نعلّم السيرفر ليُجرَّب ببروكسي جديد
+async function apiCheck(r, timeout, count){
+  const P = (px, trial) => Object.assign(checkPayload(r, {timeout, count}), (r.type||'xtream')==='xtream' ? {host:r.host} : {}, {proxy:px, trial});
+  const saved = proxyOf(r); delete r.viaLost;
+  const out = await api('/api/check', P('', !!saved));
+  if(!saved || grp(out.state)==='expired') return out;
+  const add = (o, t) => { o.message = (o.message ? o.message+' — ' : '') + t; return o; };
+  if(grp(out.state)==='ok') return Object.assign(add(out, 'عاد يعمل بدون VPN'), {viaProxy:false, proxyUsed:''});
+  const o2 = await api('/api/check', P(saved, false));
+  if(grp(o2.state)==='ok') return add(o2, 'يعمل عبر VPN');
+  if(grp(o2.state)!=='offline') return o2;
+  r.viaLost = true;
+  return add(Object.assign({}, out, {prev:o2.prev, hist:o2.hist}), 'توقف البروكسي المحفوظ');
+}
 async function checkOne(r, timeout, count, deep){
   r._prev = {state:r.state, message:r.message};
   r.state = 'checking'; r.message = ''; touch(r);
+  const keepQ = {quality:r.quality, kbps:r.kbps, deepMsg:r.deepMsg};
   try {
-    const out = await api('/api/check', checkPayload(r, {timeout, count}));
-    const keepQ = {quality:r.quality, kbps:r.kbps, deepMsg:r.deepMsg};
-    Object.assign(r, out);
-    if(!deep) Object.assign(r, keepQ);
+    Object.assign(r, await apiCheck(r, timeout, count));
+    Object.assign(r, keepQ);
   } catch(e){ if(stop){ restoreStopped([r]); touch(r); return; } r.state = 'error'; r.message = 'تعذر الاتصال بالأداة: ' + e.message; }
   delete r._prev;
   if(stop){ touch(r); return; }
-  if(deep && grp(r.state)==='ok' && (r.type||'xtream')==='xtream') await deepOne(r, timeout);
-  if(!stop && grp(r.state)!=='ok' && r.http_code && !r.ua && SET.ua_auto!==false){   // رفض السيرفر — جرّب هويات أخرى
+  if(grp(r.state)!=='ok' && r.http_code && !r.ua && SET.ua_auto!==false){   // رفض السيرفر — جرّب هويات أخرى
     r.message = (r.message||'') + ' — جاري تجربة هويات مشغّل أخرى...'; touch(r);
     try{
       const d = await api('/api/ua_detect', checkPayload(r, {stream:false, timeout: Math.min(10, timeout||10)}));
       if(d.best && !d.default_ok){
         r.ua = d.best;
-        const out = await api('/api/check', checkPayload(r, {timeout, count}));
-        Object.assign(r, out);
+        Object.assign(r, await apiCheck(r, timeout, count), keepQ);
         if(grp(r.state)==='ok') r.message = 'يعمل بهوية ' + d.best_name + ' (اكتُشفت تلقائياً)'; else delete r.ua;
-      } else { r.message = String(r.message||'').replace(' — جاري تجربة هويات مشغّل أخرى...', ''); }
+      }
     }catch(e){}
+    r.message = String(r.message||'').replace(' — جاري تجربة هويات مشغّل أخرى...', '');
   }
+  if(!stop && deep && grp(r.state)==='ok' && (r.type||'xtream')==='xtream') await deepOne(r, timeout);
   if(!stop && grp(r.state)==='ok' && SET.adult_scan!==false) await adultOne(r, timeout);
   touch(r);
 }
@@ -3546,7 +3891,8 @@ async function adultOne(r, timeout){
 async function deepOne(r, timeout){
   r.deepBusy = true; touch(r);
   try{
-    const d = await api('/api/deep', {host:r.host, username:r.username, password:r.password, timeout:timeout||15, proxy:proxyOf(r), ua:r.ua||''});
+    const d = await api('/api/deep', {host:hostOf(r), username:r.username, password:r.password, timeout:timeout||15, proxy:proxyOf(r), ua:r.ua||''});
+    if(d.error) throw new Error(d.error);
     r.quality = d.quality; r.kbps = d.kbps; r.ttfb = d.ttfb_ms; r.deepMsg = d.message || ''; r.deepRes = d;
   }catch(e){ if(!stop) r.deepMsg = 'تعذر الفحص العميق'; }
   r.deepBusy = false;
@@ -3576,9 +3922,11 @@ async function runChecks(list){
   const ok = list.filter(r => grp(r.state)==='ok').length;
   msg(stop ? `تم الإيقاف بعد فحص ${done} من ${total}.` : `انتهى الفحص: ${ok} يعمل من أصل ${total}.`);
   render();
-  if(!stop && $('#retryproxy') && $('#retryproxy').checked){
-    await retryViaProxy(list.filter(r => grp(r.state)==='offline' || grp(r.state)==='bad'));
-  }
+  // الخيار المفعّل يعيد كل غير العاملة، وبدونه نعيد فقط ما كان يعمل عبر VPN وتوقف بروكسيه
+  const again = !stop && $('#retryproxy') && $('#retryproxy').checked;
+  const redo = stop ? [] : list.filter(r => ['offline','bad'].includes(grp(r.state)) && (again || r.viaLost));
+  list.forEach(r => { delete r.viaLost; });
+  if(redo.length) await retryViaProxy(redo);
   running = false; setBtns();
   render();
 }
@@ -3587,7 +3935,8 @@ async function retryViaProxy(failed){
   if(!failed.length) return;
   const manual = ($('#proxy').value || '').trim();
   let proxies = [];
-  if(manual) proxies.push(manual);
+  if(/^socks/i.test(manual)) toast('بروكسي SOCKS غير مدعوم — استخدم صيغة http://host:port. سأجرّب بروكسيات أخرى', null, null, 6000);
+  else if(manual) proxies.push(manual);
   msg(`جاري تجهيز بروكسيات VPN لإعادة تجربة ${failed.length} سيرفراً...`);
   try{
     const pr = await api('/api/find_proxies', {country:'us', count:6});
@@ -3611,7 +3960,7 @@ async function retryViaProxy(failed){
         if(stop) break;
         r.state = 'checking'; r.message = 'تجربة عبر VPN...'; touch(r);
         let res;
-        try{ res = await api('/api/check', Object.assign(checkPayload(r, {timeout}), {proxy:px})); }
+        try{ res = await api('/api/check', Object.assign(checkPayload(r, {timeout}), (r.type||'xtream')==='xtream' ? {host:r.host} : {}, {proxy:px})); }
         catch(e){ continue; }
         if(grp(res.state)==='ok'){ best = res; usedPx = px; break; }
         if(!best || (grp(res.state)!=='offline' && grp(best.state)==='offline')){ best = res; usedPx = px; }
@@ -3620,7 +3969,7 @@ async function retryViaProxy(failed){
         Object.assign(r, best);
         if(grp(r.state)==='ok'){ r.viaProxy = true; r.proxyUsed = usedPx; fixed++; r.message = (r.message?r.message+' — ':'') + 'يعمل عبر VPN';
           if(deep && (r.type||'xtream')==='xtream') await deepOne(r, timeout); }
-        else { r.viaProxy = false; r.proxyUsed = ''; }
+        else if(!r.viaProxy) r.proxyUsed = '';                   // من كان يعمل عبر VPN تبقى علامته
       }
       done++;
       $('#bar').style.width = (done/total*100).toFixed(1) + '%';
@@ -3661,7 +4010,7 @@ function exportCsvFallback(list){
   for(const r of list){
     lines.push([ (ST[r.state]||ST.error)[0], r.host, r.username, r.password,
       r.exp_date || (r.unlimited?'غير محدود':''), r.unlimited?'غير محدود':(r.days_left ?? ''),
-      r.active_cons, r.max_cons, r.created, r.ping_ms, scoreOf(r) ?? '', (QL[r.quality]||[''])[0], r.message, r.m3u ].map(q).join(','));
+      r.active_cons, r.max_cons, r.created, r.ping_ms, scoreOf(r) ?? '', (QL[qOf(r)]||[''])[0], r.message, r.m3u ].map(q).join(','));
   }
   downloadBlob(new Blob(['﻿' + lines.join('\r\n')], {type:'text/csv;charset=utf-8'}), 'iptv_results_' + stamp() + '.csv');
 }
@@ -3676,7 +4025,7 @@ async function exportXlsx(list){
     toast('تم تصدير ملف إكسل');
   }catch(e){ toast('تعذّر إنشاء إكسل — تم التصدير بصيغة CSV بدلاً منه'); exportCsvFallback(list); }
 }
-const m3uOf = r => (r.type==='m3u') ? (r.m3uurl||r.host) : (r.type==='stalker') ? (r.portal||r.host) : (r.m3u || `${r.host}/get.php?username=${encodeURIComponent(r.username)}&password=${encodeURIComponent(r.password)}&type=m3u_plus&output=ts`);
+const m3uOf = r => (r.type==='m3u') ? (r.m3uurl||r.host) : (r.type==='stalker') ? (r.portal||r.host) : (r.m3u || `${hostOf(r)}/get.php?username=${encodeURIComponent(r.username)}&password=${encodeURIComponent(r.password)}&type=m3u_plus&output=ts`);
 function m3uFile(list){
   const ok = list.filter(r => grp(r.state)==='ok');
   if(!ok.length) return toast('لا توجد سيرفرات شغالة');
@@ -3730,9 +4079,9 @@ $('#bkClear').onclick = () => { rows.forEach(r => r.sel=false); render(); };
 
 // ---------------- حفظ/استيراد المشروع ----------------
 const PROJ_FIELDS = ['host','username','password','type','portal','mac','isFull','m3uurl','rawM3u','m3uKind','title','userState','portalType','exportedId','autoRefresh','state','status','exp_ts','exp_date','days_left',
-  'unlimited','active_cons','max_cons','trial','created','channels','ping_ms','server_tz','message','m3u','viaProxy','proxyUsed','note','quality','kbps','deepMsg','ua','adult','hiddenCats','vpnMark'];
+  'unlimited','active_cons','max_cons','trial','created','channels','ping_ms','server_tz','message','m3u','viaProxy','proxyUsed','note','quality','kbps','deepMsg','ua','adult','hiddenCats','vpnMark','qOk'];
 // كل قيمة قادمة من ملف تُحوَّل إلى نوعها الصحيح قبل عرضها — ملف من شخص آخر لا يستطيع إدخال كود
-const NUM_F = ['exp_ts','days_left','active_cons','max_cons','channels','ping_ms','kbps','ttfb'], BOOL_F = ['unlimited','viaProxy','isFull','autoRefresh'];
+const NUM_F = ['exp_ts','days_left','active_cons','max_cons','channels','ping_ms','kbps','ttfb'], BOOL_F = ['unlimited','viaProxy','isFull','autoRefresh','qOk'];
 const toNum = v => { const n = (typeof v==='string' && v.trim()!=='') ? Number(v) : v; return (typeof n==='number' && isFinite(n)) ? n : null; };
 const isObj = v => !!v && typeof v==='object' && !Array.isArray(v);
 const strList = v => Array.isArray(v) ? v.filter(x => typeof x==='string' || typeof x==='number').map(String) : [];
@@ -3796,7 +4145,7 @@ function importProject(data){
   }
   if(!Array.isArray(arr) || !arr.length){ toast('لا توجد سيرفرات في الملف'); return 0; }
   const valid = a => a && (a.type==='stalker' ? (a.portal&&a.mac) : a.type==='m3u' ? !!a.m3uurl : (a.host&&a.username&&a.password));
-  const byKey = {}; rows.forEach(r => byKey[key(r)] = r); let added=0;
+  const byKey = {}; rows.forEach(r => { if(hostOf(r)!==r.host) byKey[key(Object.assign({}, r, {host:hostOf(r)}))] = r; }); rows.forEach(r => byKey[key(r)] = r); let added=0;
   for(const raw of arr){
     if(!isObj(raw)) continue;
     const a = cleanRow(raw, true);
@@ -3853,7 +4202,7 @@ function exportIptvnator(sel){
     };
     if(t==='stalker') return {...common, connection:{portalUrl:r.portal||r.host, macAddress:r.mac||r.username, isFullStalkerPortal:!!r.isFull}};
     if(t==='m3u') return {...common, source:{kind:r.m3uKind||'url', url:r.m3uurl||r.host, rawM3u:(r.rawM3u && r.rawM3u.length) ? r.rawM3u : '#EXTM3U\n'}};   // rawM3u صالح دائماً
-    return {...common, connection:{serverUrl:r.host, username:r.username, password:r.password}};
+    return {...common, connection:{serverUrl:hostOf(r), username:r.username, password:r.password}};
   });
   const payload = {kind:'iptvnator-playlist-backup', version:1, exportedAt:new Date().toISOString(), includeSecrets:true, playlists};
   downloadBlob(new Blob([JSON.stringify(payload, null, 1)], {type:'application/json'}), 'iptvnator-playlist-backup-' + stamp() + '.json');
@@ -4027,7 +4376,7 @@ document.addEventListener('dragover', e => e.preventDefault());
 document.addEventListener('drop', e => { e.preventDefault(); dragN = 0; document.body.classList.remove('drag'); if(e.dataTransfer.files.length) loadFiles(e.dataTransfer.files); });
 $('#sort').onchange = () => { render(); saveNow(); };
 $('#q').oninput = scheduleRender;
-$('#stats').onclick = e => { const s = e.target.closest('.stat'); if(s){ filter = s.dataset.f; render(); } };
+$('#stats').onclick = e => { const s = e.target.closest('.stat'); if(s){ filter = s.dataset.f; computeDup(); dropHiddenSel(); render(); } };
 
 // ---------------- البروكسي ----------------
 try{ $('#proxy').value = window.__PROXY__ || ''; }catch(e){}
@@ -4069,7 +4418,7 @@ const KPATH = {live:'live', vod:'movie', series:'series'};
 const RH = 34;
 const PVC = {};                       // ذاكرة مؤقتة للقوائم لكل سيرفر
 let pv = null, pvTimers = {};
-const sk = () => key(pv.r);
+const sk = () => favKey(pv.r);
 const kindOf = it => (it && it.kind) || (pv.view==='episodes' ? 'series' : (pv.tab==='fav'||pv.tab==='recent') ? 'live' : pv.tab);
 const itemKey = it => it.ou || it.cmd || (kindOf(it)+':'+it.id);
 const tabKinds = () => ((pv.type==='xtream') ? ['live','vod','series','fav','recent','all'] : ['live','fav','recent']).concat(pv.results ? ['res'] : []);
@@ -4090,7 +4439,7 @@ const isFolder = it => pv.view==='list' && (pv.tab==='series' || ((pv.tab==='all
 
 async function regSrv(r){
   const t = r.type||'xtream';
-  const o = await api('/api/reg', {type:t, host: t==='stalker'?(r.portal||r.host): t==='m3u'?(r.m3uurl||r.host): r.host,
+  const o = await api('/api/reg', {type:t, host: t==='stalker'?(r.portal||r.host): t==='m3u'?(r.m3uurl||r.host): hostOf(r),
     username:r.username||'', password:r.password||'', mac:r.mac||(t==='stalker'?r.username:''), proxy:proxyOf(r), ua:r.ua||''});
   return o.s;
 }
@@ -4104,7 +4453,7 @@ function directUrl(it){
   const r = pv.r;
   if(pv.type==='m3u') return it.ou;
   if(pv.type==='stalker') return '';
-  return `${r.host}/${KPATH[kindOf(it)]}/${encodeURIComponent(r.username)}/${encodeURIComponent(r.password)}/${it.id}.${it.ext||'ts'}`;
+  return `${hostOf(r)}/${KPATH[kindOf(it)]}/${encodeURIComponent(r.username)}/${encodeURIComponent(r.password)}/${it.id}.${it.ext||'ts'}`;
 }
 function attemptsOf(it){
   const k = kindOf(it);
@@ -4152,7 +4501,7 @@ async function loadContent(force){
   const data = {live:{cats:{},items:[],loaded:true}, vod:{cats:{},items:[],loaded:false}, series:{cats:{},items:[],loaded:false}};
   let err = '';
   if(pv.type==='xtream'){
-    const res = await api('/api/content', {host:r.host, username:r.username, password:r.password, proxy:proxyOf(r), ua:r.ua||'', force:!!force});
+    const res = await api('/api/content', {host:hostOf(r), username:r.username, password:r.password, proxy:proxyOf(r), ua:r.ua||'', force:!!force});
     pv.cachedAt = res.cached_at || 0;
     data.live = {cats:(res.live||{}).cats||{}, items:(res.live||{}).items||[], loaded:true};
     data.vod.cats = (res.vod||{}).cats||{}; data.series.cats = (res.series||{}).cats||{};
@@ -4173,7 +4522,7 @@ async function ensureLoaded(k){
   if(!pv.data[k] || pv.data[k].loaded || pv.type!=='xtream') return;
   pvMsg(k==='vod' ? 'جاري تحميل الأفلام (مرة واحدة)...' : 'جاري تحميل المسلسلات (مرة واحدة)...');
   try{
-    const res = await api('/api/streams', {host:pv.r.host, username:pv.r.username, password:pv.r.password, kind:k, proxy:proxyOf(pv.r), ua:pv.r.ua||'', force:!!pv.forceLists});
+    const res = await api('/api/streams', {host:hostOf(pv.r), username:pv.r.username, password:pv.r.password, kind:k, proxy:proxyOf(pv.r), ua:pv.r.ua||'', force:!!pv.forceLists});
     pv.data[k].items = res.items || []; pv.data[k].loaded = true;
     pvMsg(res.error ? ('تعذّر التحميل: '+res.error) : `${pv.data[k].items.length} عنصر — اختر واحداً.`);
   }catch(e){ pvMsg('تعذّر تحميل هذا القسم.'); }
@@ -4192,6 +4541,7 @@ function tabLabels(){
 
 // ---- فتح المشغّل ----
 async function openPlayer(r, keep){
+  migrateFavs(r);
   pvStop();
   const t = r.type||'xtream';
   pv = {r, type:t, sid:'', results:(keep && keep.results) ? keep.results.map(m => Object.assign({}, m, {kind:m.kind||'live'})) : null, tab:'live', view:'list', curSeries:null, episodes:[], cur:null, list:[], data:null, player:null, hls:null,
@@ -4324,7 +4674,7 @@ async function onItemClick(i){
   if(isFolder(it)){
     pv.allQ = $('#pvQ').value;
     pv.curSeries = it; pvMsg('جاري جلب حلقات: '+it.name);
-    let res; try{ res = await api('/api/series', {host:pv.r.host, username:pv.r.username, password:pv.r.password, series_id:it.id, proxy:proxyOf(pv.r), ua:pv.r.ua||''}); }
+    let res; try{ res = await api('/api/series', {host:hostOf(pv.r), username:pv.r.username, password:pv.r.password, series_id:it.id, proxy:proxyOf(pv.r), ua:pv.r.ua||''}); }
     catch(x){ pvMsg('تعذر جلب الحلقات.'); return; }
     if(!pv) return;
     pv.episodes = (res.episodes||[]).map(x => Object.assign({}, x, {kind:'series'})); pv.view = 'episodes';
@@ -4371,7 +4721,7 @@ async function loadExtra(it){
   try{
     if(k==='live'){
       showInfo({}, it.name);
-      const e = await api('/api/epg', {host:r.host, username:r.username, password:r.password, stream_id:it.id, proxy:proxyOf(r), ua:r.ua||''});
+      const e = await api('/api/epg', {host:hostOf(r), username:r.username, password:r.password, stream_id:it.id, proxy:proxyOf(r), ua:r.ua||''});
       if(!pv || pv.cur!==mine) return;
       const now = Date.now()/1000, items = (e.items||[]).filter(x => x.end>now).sort((a,b)=>a.start-b.start);
       const hm = t => new Date(t*1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
@@ -4379,7 +4729,7 @@ async function loadExtra(it){
       const html = (cur ? `<div class="small">▶ الآن: <b>${esc(cur.title)}</b> (${hm(cur.start)}–${hm(cur.end)})</div>` : '') + (nxt ? `<div class="small">⏭ التالي: ${esc(nxt.title)} (${hm(nxt.start)})</div>` : '');
       if(html) showInfo({}, it.name, html);
     } else if(k==='vod'){
-      const v = await api('/api/vodinfo', {host:r.host, username:r.username, password:r.password, vod_id:it.id, proxy:proxyOf(r), ua:r.ua||''});
+      const v = await api('/api/vodinfo', {host:hostOf(r), username:r.username, password:r.password, vod_id:it.id, proxy:proxyOf(r), ua:r.ua||''});
       if(!pv || pv.cur!==mine) return;
       showInfo(v.info, it.name);
     } else if(pv.curSeries && it.plot){ showInfo({cover:it.img, plot:it.plot, duration:it.dur}, it.name); }
@@ -4489,7 +4839,7 @@ async function onFail(it, why){
     it._resolved = true;
     pvMsg('السيرفر رفض الملف — جاري البحث عن الصيغة الصحيحة للملف...');
     try{
-      const rr = await api('/api/vod_resolve', {host:pv.r.host, username:pv.r.username, password:pv.r.password, vod_id:it.id, ext:it.ext||'', kind:kindOf(it), proxy:proxyOf(pv.r), ua:pv.r.ua||''});
+      const rr = await api('/api/vod_resolve', {host:hostOf(pv.r), username:pv.r.username, password:pv.r.password, vod_id:it.id, ext:it.ext||'', kind:kindOf(it), proxy:proxyOf(pv.r), ua:pv.r.ua||''});
       if(!pv || pv.cur!==it) return;
       try{ api('/api/log', {op:'add', msg:`بحث الامتداد لـ «${it.name}»: ` + (rr.tried||[]).map(t => t.ext+'='+t.status).join('، ')}); }catch(e){}
       if(rr.ext && rr.ext !== (it.ext||'')){
@@ -4869,6 +5219,13 @@ function setVpnMark(list, on){
   list.forEach(r => { r.vpnMark = on; });
   render(); toast(on ? `أُضيفت علامة 🛡️ إلى ${list.length} سيرفر` : `أُزيلت علامة 🛡️ من ${list.length} سيرفر`);
 }
+// تأكيد يدوي أن البث يعمل — نتيجة الفحص تبقى محفوظة تحته وتعود عند الإلغاء
+function setQOk(list, on){
+  if(!list.length) return;
+  list.forEach(r => { if(on) r.qOk = true; else delete r.qOk; });
+  render(); toast(on ? `تم تأكيد أن ${list.length} سيرفر يعمل` : `أُلغي التأكيد عن ${list.length} سيرفر`);
+}
+$('#bkOk').onclick = () => { const l = selected().filter(r => (r.type||'xtream')==='xtream'); if(!l.length) return toast('هذه العلامة لسيرفرات Xtream فقط'); setQOk(l, !l.every(r => r.qOk)); };
 $('#bkVpnOn').onclick = () => setVpnMark(selected(), true);
 $('#bkVpnOff').onclick = () => setVpnMark(selected(), false);
 async function detectUa(r, stream){
@@ -4952,7 +5309,7 @@ $('#tb').addEventListener('change', e => {
   const t = ts.value, old = r.type || 'xtream'; if(t===old) return;
   if(t==='stalker'){ r.portal = r.host; r.mac = (r.mac || (/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(r.username)?r.username:'')).toUpperCase(); if(r.mac) r.username = r.mac; }
   if(t==='m3u'){ r.m3uurl = r.host; r.rawM3u = ''; }
-  r.type = t; r.state = 'pending'; r.message = 'تم تغيير النوع — أعد الفحص'; r.m3u = ''; r.quality = ''; render();
+  r.type = t; r.state = 'pending'; r.message = 'تم تغيير النوع — أعد الفحص'; r.m3u = ''; r.quality = ''; delete r.qOk; delete r.base; render();
   toast('تم تغيير النوع إلى ' + (TYPES.find(x=>x[0]===t)||[])[1] + ' — اضغط 🔁 لإعادة الفحص');
 });
 function bakeOrder(){
@@ -5024,14 +5381,16 @@ $('#tb').addEventListener('input', e => {
   const el = e.target.closest('.datain'); if(!el) return;
   const r = rows.find(x => x.id === +el.dataset.id); if(!r) return;
   const f = el.dataset.f, v = el.value.trim();
+  const fk0 = favKey(r);
   if(f === 'host'){
-    r.host = v;
+    r.host = v; delete r.base; delete r.scheme_note;
     if(r.type === 'stalker') r.portal = v;
     if(r.type === 'm3u'){ r.m3uurl = v; r.rawM3u = ''; }
   } else if(f === 'username'){
     r.username = v;
     if(r.type === 'stalker') r.mac = v.toUpperCase();
   } else if(f === 'password'){ r.password = v; }
+  moveFavKey(fk0, favKey(r), rows.some(x => x!==r && favKey(x)===fk0));
   r.m3u = ''; saveSoon();
 });
 
@@ -5091,13 +5450,15 @@ async function openDetails(r){
       (r.adult && r.adult.manual ? ' <button class="sec" id="dtReAdult" style="padding:2px 8px;font-size:12px">إعادة الفحص التلقائي</button>' : '') +
       (!(r.adult && r.adult.adult) ? ' <button class="sec" id="dtAddAdult" style="padding:2px 8px;font-size:12px">إضافة علامة 🔞</button>' : '')),
     cell('علامة VPN', (vpnShown(r) ? '🛡️ موجودة' : 'لا') + ` <button class="sec" id="dtVpn" style="padding:2px 8px;font-size:12px">${vpnShown(r) ? 'إزالة العلامة' : 'إضافة علامة 🛡️'}</button>`),
+    ...(t==='xtream' ? [cell('حالة البث', (QL[qOf(r)] ? QL[qOf(r)][0] : 'لم يُفحص') + ` <button class="sec" id="dtOk" style="padding:2px 8px;font-size:12px">${r.qOk ? 'إلغاء التأكيد والعودة لنتيجة الفحص' : '✅ مؤكد أنه يعمل'}</button>`)] : []),
     cell('العنوان الفعلي', esc(r.base||'')), cell('ملاحظة العنوان', esc(r.scheme_note||''))].join('');
   const hist = (r.hist||[]).slice().reverse().map(h => `<tr><td>${new Date(h.t*1000).toLocaleString()}</td><td>${esc((ST[h.s]||ST.error)[0])}</td><td>${h.e?new Date(h.e*1000).toLocaleDateString():'—'}</td><td>${h.ms!=null?esc(h.ms)+' ms':'—'}</td></tr>`).join('');
-  const deep = r.deepRes ? `<h4>الفحص العميق: <span class="b ${(QL[r.quality]||[])[1]||''}">${(QL[r.quality]||['—'])[0]}</span> <span class="small">${esc(r.deepMsg||'')}</span></h4><table class="tbl2"><tr><th>القناة</th><th>نجح</th><th>TTFB</th><th>kbps</th><th>ملاحظة</th></tr>${(r.deepRes.samples||[]).map(s => `<tr><td>${esc(s.name||'')}</td><td>${s.ok?'✅':'❌'}</td><td>${s.ttfb!=null?esc(s.ttfb)+' ms':'—'}</td><td>${esc(s.kbps ?? '—')}</td><td>${esc(s.why||'')}</td></tr>`).join('')}</table>` : '';
+  const deep = r.deepRes ? `<h4>الفحص العميق: <span class="b ${(QL[r.quality]||[])[1]||''}">${(QL[r.quality]||['—'])[0]}</span> <span class="small">${esc(r.deepMsg||'')}</span></h4><table class="tbl2"><tr><th>القناة</th><th>نجح</th><th>TTFB</th><th>kbps</th><th>ملاحظة</th></tr>${(r.deepRes.samples||[]).map(s => `<tr><td>${s.pref?'<span title="من قنواتك المحددة">📌</span> ':''}${esc(s.name||'')}</td><td>${s.ok?'✅':'❌'}</td><td>${s.ttfb!=null?esc(s.ttfb)+' ms':'—'}</td><td>${esc(s.kbps ?? '—')}</td><td>${esc(s.why||'')}</td></tr>`).join('')}</table>` : '';
   $('#dtBody').innerHTML = `<div class="mgrid">${base}</div><div id="dtExtra" class="small">⏳ جاري جلب التفاصيل من السيرفر...</div>${deep}
     ${hist ? `<h4>سجل الفحوص</h4><table class="tbl2"><tr><th>الوقت</th><th>الحالة</th><th>الانتهاء</th><th>الاستجابة</th></tr>${hist}</table>` : ''}
     <div class="row" style="margin-top:12px"><button id="dtDeep" class="sec">⚡ فحص بث فعلي الآن</button><button id="dtUa" class="sec">🪪 هوية المشغّل: ${esc(uaName(r.ua))}</button></div>`;
   $('#dtUa').onclick = () => openUa([r]);
+  const okb = $('#dtOk'); if(okb) okb.onclick = () => { setQOk([r], !r.qOk); openDetails(r); };
   const ua1 = $('#dtUnAdult'); if(ua1) ua1.onclick = () => { unAdult([r], true); openDetails(r); };
   const ua3 = $('#dtAddAdult'); if(ua3) ua3.onclick = () => { addAdult([r]); openDetails(r); };
   $('#dtVpn').onclick = () => { setVpnMark([r], !vpnShown(r)); openDetails(r); };
@@ -5106,7 +5467,7 @@ async function openDetails(r){
   $('#dtDeep').onclick = async () => { $('#dtDeep').disabled = true; await deepOne(r, 20); touch(r); openDetails(r); };
   if(t!=='xtream'){ $('#dtExtra').textContent = ''; return; }
   try{
-    const d = await api('/api/details', {host:r.host, username:r.username, password:r.password, proxy:proxyOf(r), ua:r.ua||''});
+    const d = await api('/api/details', {host:hostOf(r), username:r.username, password:r.password, proxy:proxyOf(r), ua:r.ua||''});
     if(!$('#dt').classList.contains('on')) return;
     const c = d.counts||{};
     $('#dtExtra').innerHTML = `<div class="mgrid">${cell('قنوات مباشرة', tnum(c.live))}${cell('أفلام', tnum(c.vod))}${cell('مسلسلات', tnum(c.series))}${cell('الدولة', esc(d.country||''))}${cell('IP', esc(d.ip||''))}${cell('HTTPS', d.https==null?'':(d.https?'متاح':'غير متاح'))}${cell('الصيغ', esc((d.formats||[]).join(', ')))}${cell('البروتوكول', esc(d.protocol||''))}</div>${d.error?`<div class="small">${esc(d.error)}</div>`:''}`;
@@ -5166,7 +5527,7 @@ async function loadSettings(){
 }
 function fillSettings(){
   $('#sTmo').value = SET.timeout; $('#sConc').value = SET.conc; $('#sDom').value = SET.per_domain; $('#sAuto').value = SET.auto_hours;
-  $('#sDeep').checked = !!SET.deep_default; $('#sCount').checked = !!SET.count_default; $('#sNoport').checked = SET.noport!==false; $('#sAdult').checked = SET.adult_scan!==false; $('#sEngine').value = SET.window_engine || 'auto'; $('#sUaAuto').checked = SET.ua_auto!==false; $('#sUpd').checked = SET.updates!==false;
+  $('#sTestCh').value = SET.test_channels || ''; $('#sDeep').checked = !!SET.deep_default; $('#sCount').checked = !!SET.count_default; $('#sNoport').checked = SET.noport!==false; $('#sAdult').checked = SET.adult_scan!==false; $('#sEngine').value = SET.window_engine || 'auto'; $('#sUaAuto').checked = SET.ua_auto!==false; $('#sUpd').checked = SET.updates!==false;
   $('#sPlayer').value = SET.ext_player || 'auto'; $('#sPlayerPath').value = SET.ext_player_path || ''; $('#sDirect').checked = !!SET.ext_direct; $('#sFfmpeg').value = SET.ffmpeg_path || '';
   const f = (n,p) => `${n}: ${p ? '✅' : '—'}`;
   $('#sCaps').textContent = `الأدوات المكتشفة — ${f('ffmpeg',CAPS.ffmpeg)} | ${f('VLC',CAPS.vlc)} | ${f('mpv',CAPS.mpv)}${CAPS.iina!==undefined&&CAPS.platform==='darwin'?' | '+f('IINA',CAPS.iina):''}${CAPS.platform&&CAPS.platform.startsWith('win')?' | '+f('PotPlayer',CAPS.potplayer):''}`;
@@ -5195,7 +5556,7 @@ $('#bkmTb').onclick = async e => {
 };
 $('#sSave').onclick = async () => {
   const d = {timeout:+$('#sTmo').value||15, conc:+$('#sConc').value||8, per_domain:+$('#sDom').value||2, auto_hours:+$('#sAuto').value||0,
-    deep_default:$('#sDeep').checked, count_default:$('#sCount').checked, noport:$('#sNoport').checked, adult_scan:$('#sAdult').checked, window_engine:$('#sEngine').value, ua_auto:$('#sUaAuto').checked, updates:$('#sUpd').checked, ext_player:$('#sPlayer').value,
+    test_channels:$('#sTestCh').value.trim(), deep_default:$('#sDeep').checked, count_default:$('#sCount').checked, noport:$('#sNoport').checked, adult_scan:$('#sAdult').checked, window_engine:$('#sEngine').value, ua_auto:$('#sUaAuto').checked, updates:$('#sUpd').checked, ext_player:$('#sPlayer').value,
     ext_player_path:$('#sPlayerPath').value.trim(), ext_direct:$('#sDirect').checked, ffmpeg_path:$('#sFfmpeg').value.trim()};
   try{ const r = await api('/api/settings', {op:'set', data:d}); SET = Object.assign(SET, r.settings||d); CAPS = r.caps||CAPS; }catch(e){ return toast('تعذر الحفظ'); }
   $('#tmo').value = SET.timeout; $('#conc').value = SET.conc; $('#noport').checked = SET.noport!==false; render(); closeOv('#st'); toast('تم حفظ الإعدادات');
@@ -5333,7 +5694,7 @@ document.addEventListener('keydown', e => {
 
 $('#sort').onchange = () => { render(); saveNow(); };
 $('#q').oninput = scheduleRender;
-$('#stats').onclick = e => { const s = e.target.closest('.stat'); if(s){ filter = s.dataset.f; render(); } };
+$('#stats').onclick = e => { const s = e.target.closest('.stat'); if(s){ filter = s.dataset.f; computeDup(); dropHiddenSel(); render(); } };
 ['#deep','#countch','#noport'].forEach(s => { const el = $(s); if(el) el.addEventListener('change', render); });
 
 (async function init(){
@@ -5563,8 +5924,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, '{"ok":true,"shown":false}', 'application/json; charset=utf-8')
         if path == '/api/ping':
             return self._send(200, '{"ok":true}', 'application/json; charset=utf-8')
-        op_ = _opener_for(str(data.get('proxy') or ''))
         try:
+            try:
+                op_ = _opener_for(str(data.get('proxy') or ''))
+            except Exception as e:
+                if path != '/api/check':
+                    raise
+                out = _blank_result(message=str(e)[:200])
+                for k in ('host', 'username', 'password', 'm3u', 'type'):      # لا تمسح بيانات السيرفر في الواجهة
+                    out.pop(k, None)
+                return self._send(200, json.dumps(out, ensure_ascii=False), 'application/json; charset=utf-8')
             out = self._route(path, data, op_)
         except KeyError:
             return self._send(400, 'missing fields', 'text/plain; charset=utf-8')
@@ -5620,7 +5989,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {'url': '', 'error': str(e)[:160]}
         if path == '/api/deep':
             res = deep_check(sget('host'), sget('username'), sget('password'),
-                             timeout=max(5, min(60, int(data.get('timeout') or DEFAULT_TIMEOUT))), proxy=sget('proxy'))
+                             timeout=max(5, min(60, int(data.get('timeout') or DEFAULT_TIMEOUT))), proxy=sget('proxy'),
+                             prefer=str(get_settings().get('test_channels') or '')[:500])
             log_event('deep', f"{res.get('quality')} {sget('host')} ({res.get('ok')}/{res.get('total')})")
             return res
         if path == '/api/details':
@@ -5761,8 +6131,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     out = check(sget('host'), sget('username'), sget('password'), timeout=t,
                                 count_channels=bool(data.get('count')), proxy=proxy)
-            prev, hist = hist_record(hist_key(typ, data), out)
-            out['prev'], out['hist'] = prev, hist
+            if not (data.get('trial') and out.get('state') not in ('active', 'active_m3u', 'expired')):   # محاولة أولى قبل البروكسي
+                prev, hist = hist_record(hist_key(typ, data), out)
+                out['prev'], out['hist'] = prev, hist
             log_event('check', f"{typ} {out.get('state')} {hk} {data.get('username', '')} {out.get('message', '')}")
             return out
         self._send(404, 'not found', 'text/plain; charset=utf-8')

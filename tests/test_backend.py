@@ -355,6 +355,93 @@ class TestSecureUpdate(unittest.TestCase):
         self.assertEqual(ic._fetch_text(self.url + '/p', ic._build_opener(''), 5), 'FAKE')
 
 
+class TestV79(unittest.TestCase):
+    """دقة الحكم على البث، مسارات ستالكر، والبروكسي غير المدعوم."""
+    TS = b''.join(b'\x47' + bytes(187) for _ in range(1000))
+
+    def serve(self, fn):
+        class H(ic.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                code, body, ctype = fn(self)
+                self.send_response(code)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+        s = ic.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.shutdown)
+        return f'http://127.0.0.1:{s.server_address[1]}'
+
+    def xtream(self, live):
+        names = ['##### NEWS #####', 'beIN Sports 1', 'MBC 1'] + [f'Other {i}' for i in range(20)]
+
+        def fn(h):
+            p = urllib.parse.urlsplit(h.path)
+            if p.path == '/player_api.php':
+                act = urllib.parse.parse_qs(p.query).get('action', [''])[0]
+                out = {'': {'user_info': {'auth': 1, 'status': 'Active', 'max_connections': '2', 'active_cons': '0'}},
+                       'get_live_categories': [{'category_id': '1', 'category_name': 'A'}],
+                       'get_live_streams': [{'stream_id': i, 'name': n} for i, n in enumerate(names)]}.get(act, [])
+                return 200, json.dumps(out).encode(), 'application/json'
+            sid, ext = p.path.rsplit('/', 1)[1].split('.')
+            return live(h, int(sid), ext)
+        return self.serve(fn)
+
+    def test_deep_verdicts(self):
+        ok = (200, self.TS, 'video/mp2t')
+        cases = {
+            'busy 503': (lambda h, i, e: (503, b'', 'text/plain'), 'unknown'),
+            'ts refused, m3u8 missing': (lambda h, i, e: (403 if e == 'ts' else 404, b'', 'text/plain'), 'unknown'),
+            'dead channels': (lambda h, i, e: (404, b'', 'text/plain'), 'none'),
+            'same identities as player': (lambda h, i, e: (403, b'', 'text/plain') if 'VLC' in (h.headers.get('User-Agent') or '') else ok, None),
+        }
+        for name, (live, want) in cases.items():
+            with self.subTest(name):
+                r = ic.deep_check(self.xtream(live), 'u', 'p', 6)
+                if want:
+                    self.assertEqual(r['quality'], want, r)
+                else:
+                    self.assertEqual(r['ok'], 2, r)
+                self.assertGreaterEqual(r['total'], 2)
+                self.assertFalse([x for x in r['samples'] if '#' in x['name']])
+
+    def test_deep_preferred_channels(self):
+        u = self.xtream(lambda h, i, e: (200, self.TS, 'video/mp2t') if i in (1, 2) else (404, b'', 'text/plain'))
+        r = ic.deep_check(u, 'u', 'p', 6, prefer='bein, MBC')
+        self.assertEqual((r['ok'], r['total']), (2, 2), r)
+        self.assertTrue(all(x['pref'] for x in r['samples']))
+
+    def test_stalker_paths(self):
+        for ep in ('/portal.php', '/stalker_portal/server/load.php'):
+            def fn(h, ep=ep):
+                p = urllib.parse.urlsplit(h.path)
+                if p.path != ep:
+                    return (200 if p.path.startswith('/c') else 404), b'<html>stb</html>', 'text/html'
+                js = {'token': 'T'} if 'handshake' in p.query else {'end_date': '2099-01-01 00:00:00'} if 'account' in p.query else []
+                return 200, json.dumps({'js': js}).encode(), 'application/json'
+            u = self.serve(fn)
+            for path in ('/c/', '/c', '', '/portal.php'):
+                with self.subTest(ep + ' via ' + path):
+                    r = ic.check_stalker(u + path, '00:1A:79:AA:BB:CC', 5)
+                    self.assertEqual(r['state'], 'active', r['message'])
+                    self.assertTrue(r['base'].endswith(ep))
+
+    def test_unsupported_proxy_never_goes_direct(self):
+        hits = []
+        u = self.serve(lambda h: (hits.append(1), (200, b'{}', 'application/json'))[1])
+        with self.assertRaises(RuntimeError):
+            ic.check(u, 'u', 'p', 4, proxy='socks5://127.0.0.1:1')
+        self.assertIsNone(ic.open_upstream(u, {'proxy': 'socks5://127.0.0.1:1'})[0])
+        self.assertEqual(hits, [])
+
+
 class TestV66(Base):
     def test_search_vod_series(self):
         r = self.post('/api/chsearch', dict(host=self.murl, username='u1', password='p1', terms='movie, show',
