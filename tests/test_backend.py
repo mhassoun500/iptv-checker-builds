@@ -501,6 +501,164 @@ class TestAlertsData(unittest.TestCase):
         self.assertEqual(env['MO_B'], evil)
 
 
+# ---------------- 8.1 ----------------
+class TestChannels(unittest.TestCase):
+    def test_same_channel_many_spellings(self):
+        same = ['|AR| beIN Sports 1 FHD', 'AR: BEIN SPORT 1 HD', 'beIN SPORTS 1', 'BeIN Sport 1 ⁴ᴷ', 'AR - beIN Sports 1 (HEVC)', '[AR] beIN Sports ١']
+        self.assertEqual({ic.chan_key(x)[0] for x in same}, {'beinsport1'})
+        for other in ('beIN Sports 10', 'beIN Sports 2', 'beIN Sports Premium 1', 'MBC 1'):
+            self.assertNotEqual(ic.chan_key(other)[0], 'beinsport1')
+        self.assertEqual(ic.chan_key('MBC: 1 HD'), ('mbc1', 'hd'))
+        self.assertTrue(ic.chan_key('UK')[0])
+
+    def test_find_orders_by_quality(self):
+        items = [{'name': n, 'id': i} for i, n in enumerate(['AR| MBC 1 HEVC', 'MBC 1 SD', 'MBC 1 FHD', 'MBC 10', 'MBC 1'])]
+        old, ic._channel_list = ic._channel_list, lambda *a, **k: items
+        try:
+            r = ic.find_channels({}, ['mbc 1', 'x9'])
+        finally:
+            ic._channel_list = old
+        self.assertEqual([x['id'] for x in r['mbc 1']], [2, 4, 1, 0])
+        self.assertEqual(r['x9'], [])
+
+
+class TestQr(unittest.TestCase):
+    def test_known_and_sizes(self):
+        import hashlib
+        m = ic.qr_matrix('http://example.com:8080/get.php?username=USER&password=PASS')
+        self.assertEqual(hashlib.sha1(''.join(map(str, sum(m, []))).encode()).hexdigest(), '7e4065bd72d9de8b8ebfdffb06d463de5f6bcdfb')   # قُرئ بنجاح ببرنامج مستقل
+        self.assertEqual(len(ic.qr_matrix('a')), 21)
+        with self.assertRaises(ValueError):
+            ic.qr_matrix('x' * 2000)
+
+
+class TestLock(unittest.TestCase):
+    def test_lifecycle(self):
+        import glob
+        w, r = ic._write_secret, ic._read_secret
+        w(ic._SESSION_PATH, {'rows': [{'password': 'TOPSECRET'}], 'rev': 5})
+        ic.hist_flush()
+        ic._HIST = None
+        ic._write_json(ic._HIST_PATH, {'k|TOPUSER|x': []})
+        os.makedirs(ic._SESS_BAK_DIR, exist_ok=True)
+        w(os.path.join(ic._SESS_BAK_DIR, 'session-20990101-000000.json'), {'rows': [{'password': 'TOPSECRET'}], 'saved_at': 9})
+        self.assertFalse(ic.lock_enable('12')['ok'])
+        self.assertTrue(ic.lock_enable('قفل123')['ok'])
+        try:
+            blob = b''.join(open(p, 'rb').read() for p in glob.glob(ic._DATA_DIR + '/**/*', recursive=True) if os.path.isfile(p))
+            self.assertNotIn(b'TOPSECRET', blob)
+            self.assertNotIn(b'TOPUSER', blob)
+            self.assertEqual(r(ic._SESSION_PATH)['rows'][0]['password'], 'TOPSECRET')
+            self.assertIn('session-20990101-000000.json', [x['name'] for x in ic._sess_backups()])
+            ic.lock_now()
+            self.assertTrue(ic.is_locked())
+            with self.assertRaises(ic.Locked):
+                r(ic._SESSION_PATH)
+            self.assertFalse(w(ic._SESSION_PATH, {'rows': []}))            # لا كتابة فوق المقفل
+            ic.hist_record('zz', {'state': 'active'})
+            ic.hist_flush()
+            self.assertFalse(ic.lock_open('0000')['ok'])
+            self.assertTrue(ic.lock_open('قفل123')['ok'])
+            self.assertIn('k|TOPUSER|x', r(ic._HIST_PATH))
+            p = ic._SESSION_PATH + '.lock'
+            o = json.load(open(p))
+            o['d'] = o['d'][:-6] + 'AAAA=='
+            with self.assertRaises(ValueError):
+                ic.unseal(o, ic._LK['key'])
+        finally:
+            self.assertTrue(ic.lock_disable('قفل123')['ok'])
+        self.assertEqual(r(ic._SESSION_PATH)['rev'], 5)
+        self.assertEqual(glob.glob(ic._DATA_DIR + '/**/*.lock', recursive=True), [])
+
+    def test_too_many_tries(self):
+        ic.lock_enable('111111')
+        try:
+            ic.lock_now()
+            for _ in range(5):
+                ic.lock_open('9')
+            self.assertIn('انتظر', ic.lock_open('111111')['error'])
+        finally:
+            ic._LOCK_TRY.update(n=0, until=0.0)
+            self.assertTrue(ic.lock_disable('111111')['ok'])
+
+
+class TestSocks(unittest.TestCase):
+    """بروكسي SOCKS حقيقي مصغّر، والاسم يصل إليه كما هو (لا يُحل على جهاز المستخدم)."""
+    def proxy(self, ver, auth=None):
+        import socketserver
+        seen = []
+
+        class H(socketserver.BaseRequestHandler):
+            def handle(self):
+                c = self.request
+                rd = lambda n: ic._recv_n(c, n)
+                if ver == 5:
+                    m = rd(rd(2)[1])
+                    if auth:
+                        if 2 not in m:
+                            return c.sendall(b'\x05\xff')
+                        c.sendall(b'\x05\x02')
+                        rd(1)
+                        u = rd(rd(1)[0])
+                        p = rd(rd(1)[0])
+                        ok = (u, p) == auth
+                        c.sendall(b'\x01' + (b'\x00' if ok else b'\x01'))
+                        if not ok:
+                            return
+                    else:
+                        c.sendall(b'\x05\x00')
+                    t = rd(4)[3]
+                    host = '.'.join(map(str, rd(4))) if t == 1 else rd(rd(1)[0]).decode()
+                    port = int.from_bytes(rd(2), 'big')
+                else:
+                    port = int.from_bytes(rd(4)[2:], 'big')
+                    rd(4)
+                    host = b''
+                    for _ in range(2):
+                        host = b''
+                        while (x := rd(1)) != b'\x00':
+                            host += x
+                    host = host.decode()
+                seen.append(host)
+                up = ic.socket.create_connection(('127.0.0.1', port), 5)
+                c.sendall(b'\x05\x00\x00\x01' + bytes(6) if ver == 5 else b'\x00\x5a' + bytes(6))
+
+                def pipe(a, b):
+                    try:
+                        while (d := a.recv(65536)):
+                            b.sendall(d)
+                        b.shutdown(1)
+                    except OSError:
+                        pass
+                t = threading.Thread(target=pipe, args=(c, up), daemon=True)
+                t.start()
+                pipe(up, c)
+                t.join(5)
+                up.close()
+        s = socketserver.ThreadingTCPServer(('127.0.0.1', 0), H)
+        s.daemon_threads = True
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.shutdown)
+        return s.server_address[1], seen
+
+    def setUp(self):
+        _, _, url = mk.start()
+        self.port = url.rsplit(':', 1)[1]
+
+    def test_check_through_socks(self):
+        for ver, auth, px in ((5, None, 'socks5://127.0.0.1:%d'), (5, (b'u@x', b'p:w'), 'socks5h://u%%40x:p%%3Aw@127.0.0.1:%d'), (4, None, 'socks4://127.0.0.1:%d')):
+            port, seen = self.proxy(ver, auth)
+            r = ic.check(f'http://my-iptv.invalid:{self.port}', mk.USER, mk.PASS, 8, proxy=px % port)
+            self.assertEqual(r['state'], 'active', (px, r.get('message')))
+            self.assertEqual(set(seen), {'my-iptv.invalid'})
+
+    def test_bad_login_and_dead_proxy(self):
+        port, seen = self.proxy(5, (b'a', b'b'))
+        for px in (f'socks5://x:y@127.0.0.1:{port}', f'socks5://127.0.0.1:{port}', 'socks5://127.0.0.1:1'):
+            self.assertNotEqual(ic.check(f'http://127.0.0.1:{self.port}', mk.USER, mk.PASS, 5, proxy=px)['state'], 'active')
+        self.assertEqual(seen, [])
+
+
 if __name__ == '__main__':
     unittest.main()
 
@@ -694,7 +852,8 @@ class TestV79(unittest.TestCase):
         hits = []
         u = self.serve(lambda h: (hits.append(1), (200, b'{}', 'application/json'))[1])
         with self.assertRaises(RuntimeError):
-            ic.check(u, 'u', 'p', 4, proxy='socks5://127.0.0.1:1')
+            ic.check(u, 'u', 'p', 4, proxy='socks9://127.0.0.1:1')
+        self.assertNotEqual(ic.check(u, 'u', 'p', 4, proxy='socks5://127.0.0.1:1')['state'], 'active')
         self.assertIsNone(ic.open_upstream(u, {'proxy': 'socks5://127.0.0.1:1'})[0])
         self.assertEqual(hits, [])
 

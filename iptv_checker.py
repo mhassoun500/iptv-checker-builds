@@ -21,10 +21,13 @@ import random
 import select
 import secrets
 import hashlib
+import hmac
+import http.client
 import shutil
 import subprocess
 import tempfile
 import threading
+import unicodedata
 import webbrowser
 from collections import deque
 import urllib.request
@@ -34,7 +37,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.0"
+VERSION = "8.1"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -84,16 +87,101 @@ except Exception:
 TOKEN = secrets.token_urlsafe(18)                      # رمز جلسة عشوائي يحمي الوسيط المحلي
 
 
+# ---- بروكسي SOCKS4/5 (الأسماء تُحل عند البروكسي، فلا يتسرب اسم السيرفر) ----
+def _recv_n(sock, n):
+    b = b''
+    while len(b) < n:
+        c = sock.recv(n - len(b))
+        if not c:
+            raise OSError('أغلق البروكسي الاتصال')
+        b += c
+    return b
+
+
+def socks_connect(proxy_url, host, port, timeout=None):
+    p = urllib.parse.urlsplit(proxy_url)
+    user, pw = urllib.parse.unquote(p.username or '').encode(), urllib.parse.unquote(p.password or '').encode()
+    t = timeout if isinstance(timeout, (int, float)) else 30
+    sock = socket.create_connection((p.hostname, p.port or 1080), t)
+    try:
+        try:
+            name = host.encode('idna') if not host.isascii() else host.encode()
+        except UnicodeError:
+            name = host.encode('utf-8')
+        if p.scheme.lower().startswith('socks4'):
+            sock.sendall(b'\x04\x01' + int(port).to_bytes(2, 'big') + b'\x00\x00\x00\x01' + user + b'\x00' + name + b'\x00')
+            r = _recv_n(sock, 8)
+            if r[1] != 90:
+                raise OSError('رفض بروكسي SOCKS الاتصال')
+            return sock
+        sock.sendall(b'\x05\x02\x00\x02' if user else b'\x05\x01\x00')
+        r = _recv_n(sock, 2)
+        if r[0] != 5 or r[1] == 255:
+            raise OSError('بروكسي SOCKS يطلب مستخدماً وكلمة مرور' if r[0] == 5 else 'ليس بروكسي SOCKS5')
+        if r[1] == 2:
+            sock.sendall(b'\x01' + bytes([len(user)]) + user + bytes([len(pw)]) + pw)
+            if _recv_n(sock, 2)[1] != 0:
+                raise OSError('بيانات بروكسي SOCKS خاطئة')
+        try:
+            addr = b'\x01' + socket.inet_aton(host) if re.fullmatch(r'\d+\.\d+\.\d+\.\d+', host) else None
+        except OSError:
+            addr = None
+        if addr is None and ':' in host:
+            addr = b'\x04' + socket.inet_pton(socket.AF_INET6, host.strip('[]'))
+        sock.sendall(b'\x05\x01\x00' + (addr or b'\x03' + bytes([len(name)]) + name) + int(port).to_bytes(2, 'big'))
+        r = _recv_n(sock, 4)
+        if r[1] != 0:
+            raise OSError({2: 'البروكسي يمنع هذا الاتصال', 3: 'الشبكة غير متاحة عبر البروكسي', 4: 'السيرفر غير متاح عبر البروكسي',
+                           5: 'السيرفر رفض الاتصال عبر البروكسي'}.get(r[1], 'فشل اتصال بروكسي SOCKS'))
+        _recv_n(sock, {1: 4, 4: 16}.get(r[3]) or _recv_n(sock, 1)[0])
+        _recv_n(sock, 2)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+class _SocksHTTP(urllib.request.HTTPHandler):
+    def __init__(self, proxy):
+        super().__init__()
+        self.px = proxy
+
+    def http_open(self, req):
+        px = self.px
+
+        class C(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = socks_connect(px, self.host, self.port, self.timeout)
+        return self.do_open(C, req)
+
+
+class _SocksHTTPS(urllib.request.HTTPSHandler):
+    def __init__(self, proxy, ctx):
+        super().__init__(context=ctx)
+        self.px, self.mo_ctx = proxy, ctx
+
+    def https_open(self, req):
+        px, ctx = self.px, self.mo_ctx
+
+        class C(http.client.HTTPSConnection):
+            def connect(self):
+                self.sock = ctx.wrap_socket(socks_connect(px, self.host, self.port, self.timeout), server_hostname=self.host)
+        return self.do_open(C, req, context=ctx)
+
+
 def _build_opener(proxy_url=''):
     handlers = [urllib.request.HTTPSHandler(context=_SSL)]
     proxy_url = (proxy_url or '').strip()
     if proxy_url:
         scheme = proxy_url.lower().split('://', 1)[0]
         if scheme in ('socks4', 'socks5', 'socks5h', 'socks4a'):
-            raise RuntimeError('بروكسي SOCKS غير مدعوم — استخدم بروكسي HTTP/HTTPS بصيغة http://host:port')
-        if '://' not in proxy_url:
-            proxy_url = 'http://' + proxy_url
-        handlers.append(urllib.request.ProxyHandler({'http': proxy_url, 'https': proxy_url}))
+            handlers = [_SocksHTTP(proxy_url), _SocksHTTPS(proxy_url, _SSL), urllib.request.ProxyHandler({})]
+        elif scheme.startswith('socks'):
+            raise RuntimeError('نوع البروكسي غير معروف — استخدم socks5://host:port أو http://host:port')
+        else:
+            if '://' not in proxy_url:
+                proxy_url = 'http://' + proxy_url
+            handlers.append(urllib.request.ProxyHandler({'http': proxy_url, 'https': proxy_url}))
     else:
         handlers.append(urllib.request.ProxyHandler({}))   # تجاهل بروكسي النظام
     return urllib.request.build_opener(*handlers)
@@ -173,6 +261,188 @@ def _write_json(path, obj):
         return False
 
 
+# ---- قفل البيانات برقم سري ----
+# السيرفرات ونسخها الاحتياطية والسجل وقوائم القنوات تُحفظ مشفّرة في ملفات .lock.
+# المفتاح يُشتق من الرقم السري (scrypt)، والتشفير بتيار SHAKE-256 مع مصادقة HMAC-SHA256، ولا يُحفظ الرقم في أي مكان.
+_LOCK_PATH = os.path.join(_DATA_DIR, 'lock.json')
+_LK = {'key': None}
+
+
+class Locked(Exception):
+    pass
+
+
+def lock_info():
+    try:
+        with open(_LOCK_PATH, encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _derive(pin, info):
+    salt, pin = base64.b64decode(info['salt']), unicodedata.normalize('NFKC', str(pin)).encode('utf-8')
+    if info.get('kdf') == 'scrypt':
+        return hashlib.scrypt(pin, salt=salt, n=1 << 15, r=8, p=1, maxmem=1 << 26, dklen=64)
+    return hashlib.pbkdf2_hmac('sha256', pin, salt, 600_000, 64)
+
+
+def _xor(data, key, nonce):
+    ks = hashlib.shake_256(key[:32] + nonce).digest(len(data))
+    return (int.from_bytes(data, 'big') ^ int.from_bytes(ks, 'big')).to_bytes(len(data), 'big')
+
+
+def seal(obj, key):
+    nonce, raw = secrets.token_bytes(24), json.dumps(obj, ensure_ascii=False).encode('utf-8')
+    ct = _xor(raw, key, nonce)
+    return {'enc': 1, 'n': base64.b64encode(nonce).decode(), 'd': base64.b64encode(ct).decode(),
+            'm': hmac.new(key[32:], nonce + ct, 'sha256').hexdigest()}
+
+
+def unseal(o, key):
+    nonce, ct = base64.b64decode(o['n']), base64.b64decode(o['d'])
+    if not hmac.compare_digest(hmac.new(key[32:], nonce + ct, 'sha256').hexdigest(), str(o['m'])):
+        raise ValueError('ملف مشفّر تالف أو الرقم خاطئ')
+    return json.loads(_xor(ct, key, nonce).decode('utf-8'))
+
+
+def is_locked():
+    return _LK['key'] is None and os.path.exists(_LOCK_PATH)
+
+
+def _write_secret(path, obj):
+    if not os.path.exists(_LOCK_PATH):
+        return _write_json(path, obj)
+    if _LK['key'] is None:
+        return False
+    return _write_json(path + '.lock', seal(obj, _LK['key']))
+
+
+def _read_secret(path):
+    """يقرأ ملفاً محمياً (أو عادياً إن لم يكن القفل مفعّلاً). يرفع استثناء إن لم يوجد."""
+    if not os.path.exists(_LOCK_PATH):
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    if _LK['key'] is None:
+        raise Locked()
+    with open(path + '.lock', encoding='utf-8') as f:
+        return unseal(json.load(f), _LK['key'])
+
+
+def _secret_files():
+    out = [_SESSION_PATH, _HIST_PATH]
+    for d in (_SESS_BAK_DIR, os.path.join(_DATA_DIR, 'cache')):
+        try:
+            out += [os.path.join(d, n) for n in os.listdir(d)]
+        except OSError:
+            pass
+    return sorted({p[:-5] if p.endswith('.lock') else p for p in out if p.endswith(('.json', '.json.lock'))})
+
+
+def lock_enable(pin):
+    if os.path.exists(_LOCK_PATH):
+        return {'ok': False, 'error': 'القفل مفعّل مسبقاً'}
+    if len(str(pin)) < 4:
+        return {'ok': False, 'error': 'الرقم السري قصير — 4 خانات على الأقل'}
+    hist_flush()
+    info = {'v': 1, 'kdf': 'scrypt' if hasattr(hashlib, 'scrypt') else 'pbkdf2', 'salt': base64.b64encode(secrets.token_bytes(16)).decode()}
+    key = _derive(pin, info)
+    info['check'] = seal('ok', key)
+    todo, done = [p for p in _secret_files() if os.path.exists(p)], []
+    for p in todo:                                          # المشفّر أولاً، ولا يُحذف الأصل إلا بعد نجاح الجميع
+        try:
+            with open(p, encoding='utf-8') as f:
+                obj = json.load(f)
+        except Exception:
+            done.append(p)                                   # ملف تالف أصلاً
+            continue
+        if not _write_json(p + '.lock', seal(obj, key)):
+            return {'ok': False, 'error': 'تعذّرت الكتابة على القرص — لم يتغير شيء'}
+        done.append(p)
+    if not _write_json(_LOCK_PATH, info):
+        return {'ok': False, 'error': 'تعذّرت الكتابة على القرص — لم يتغير شيء'}
+    _LK['key'] = key
+    for p in done:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return {'ok': True}
+
+
+_LOCK_TRY = {'n': 0, 'until': 0.0}
+
+
+def lock_open(pin):
+    info, now = lock_info(), time.time()
+    if not info:
+        return {'ok': True}
+    if now < _LOCK_TRY['until']:
+        return {'ok': False, 'error': f"محاولات كثيرة — انتظر {int(_LOCK_TRY['until'] - now) + 1} ثانية"}
+    key = _derive(pin, info)
+    try:
+        unseal(info['check'], key)
+    except Exception:
+        _LOCK_TRY['n'] += 1
+        if _LOCK_TRY['n'] >= 5:
+            _LOCK_TRY['until'] = now + min(300, 5 * 2 ** (_LOCK_TRY['n'] - 5))
+        return {'ok': False, 'error': 'الرقم السري غير صحيح'}
+    _LOCK_TRY.update(n=0, until=0.0)
+    _LK['key'] = key
+    return {'ok': True}
+
+
+def lock_disable(pin):
+    r = lock_open(pin)
+    if not r['ok']:
+        return r
+    hist_flush()
+    done = []
+    for p in _secret_files():
+        if not os.path.exists(p + '.lock'):
+            continue
+        try:
+            obj = _read_secret(p)
+        except Exception:
+            continue
+        if not _write_json(p, obj):
+            return {'ok': False, 'error': 'تعذّرت الكتابة على القرص — ما زال القفل مفعّلاً'}
+        done.append(p)
+    os.remove(_LOCK_PATH)
+    _LK['key'] = None
+    for p in done:
+        try:
+            os.remove(p + '.lock')
+        except OSError:
+            pass
+    return {'ok': True}
+
+
+def lock_now():
+    global _HIST
+    hist_flush()
+    with _HIST_LOCK:
+        _HIST = None
+    _LK['key'] = None
+    _REG.clear()
+    with _CH_LOCK:
+        _CH_CACHE.clear()
+
+
+def lock_reset():
+    """نسي الرقم: ابدأ بقائمة فارغة. الملفات المشفّرة تُنقل إلى مجلد جانبي ولا تُحذف."""
+    if not os.path.exists(_LOCK_PATH):
+        return {'ok': False}
+    d = os.path.join(_DATA_DIR, 'locked-' + time.strftime('%Y%m%d-%H%M%S'))
+    os.makedirs(d, exist_ok=True)
+    for p in _secret_files():
+        if os.path.exists(p + '.lock'):
+            os.replace(p + '.lock', os.path.join(d, os.path.basename(p) + '.lock'))
+    os.replace(_LOCK_PATH, os.path.join(d, 'lock.json'))
+    lock_now()
+    return {'ok': True, 'dir': d}
+
+
 def load_cfg():
     try:
         with open(_CFG_PATH, encoding='utf-8') as f:
@@ -190,7 +460,7 @@ def save_cfg(d):
 DEFAULT_SETTINGS = {'per_domain': 2, 'ffmpeg_path': '', 'ext_player': 'auto', 'ext_player_path': '',
                     'ext_direct': False, 'updates': True, 'auto_hours': 0, 'deep_default': False,
                     'count_default': False, 'timeout': 15, 'conc': 8, 'adult_scan': True, 'ua_auto': True, 'window_engine': 'auto', 'noport': True,
-                    'test_channels': '', 'notify': True, 'notify_days': 3}
+                    'test_channels': '', 'notify': True, 'notify_days': 3, 'gpu': True}
 
 
 def get_settings():
@@ -268,9 +538,10 @@ def _hist_load():
     global _HIST
     if _HIST is None:
         try:
-            with open(_HIST_PATH, encoding='utf-8') as f:
-                _HIST = json.load(f)
+            _HIST = _read_secret(_HIST_PATH)
         except Exception:
+            if is_locked():
+                return {}
             _HIST = {}
     return _HIST
 
@@ -316,7 +587,7 @@ def hist_flush():
     with _HIST_LOCK:
         if _HIST is not None and _HIST_DIRTY:
             _HIST_DIRTY = False
-            _write_json(_HIST_PATH, _HIST)
+            _write_secret(_HIST_PATH, _HIST)
 
 
 def _hist_saver():
@@ -1331,17 +1602,17 @@ def cached_list(key, fetch, force=False, ok=lambda r: True):
     path = _lcache_path(key)
     if not force:
         try:
-            if time.time() - os.path.getmtime(path) < _LCACHE_TTL:
-                with open(path, encoding='utf-8') as f:
-                    r = json.load(f)
-                r['cached_at'] = int(os.path.getmtime(path))
+            real = path + '.lock' if os.path.exists(_LOCK_PATH) else path
+            if time.time() - os.path.getmtime(real) < _LCACHE_TTL:
+                r = _read_secret(path)
+                r['cached_at'] = int(os.path.getmtime(real))
                 return r
         except Exception:
             pass
     r = fetch()
     if ok(r):
         try:
-            _write_json(path, r)
+            _write_secret(path, r)
         except Exception:
             pass
     return r
@@ -2367,6 +2638,195 @@ def channel_search(d, terms, verify=False, timeout=25, force=False, kinds=('live
     return out
 
 
+# ---------------- قنواتي: نفس القناة في كل السيرفرات ----------------
+_CC = ('ar|ara|arab|arabic|uk|us|usa|ca|fr|eg|egy|ksa|sa|sau|ae|uae|qa|qat|kw|kwt|bh|om|iq|jo|lb|sy|ps|ly|tn|dz|ma|mar|sd|ye|tr|de|es|it|nl|be|pt|br|'
+       'ch|at|gr|pl|ro|ru|in|pk|af|ir|alb|al|exyu|se|dk|no|fi|lat|la|mx|vip|ott|sport|sports')
+_CC_RE = re.compile(r'^\s*(?:[\[(|┃│]+\s*(?:%s)\s*[\])|┃│:\-]*|(?:%s)\s*(?:[|┃│:\]]|-(?=\s)|\s-\s))\s*' % (_CC, _CC), re.I)
+_Q_TOK = re.compile(r'(?<![0-9a-z])(4k|8k|uhd|fhd|full\s*hd|hd|sd|lq|hq|hevc|h\.?26[45]|x26[45]|raw|50\s*fps|60\s*fps|fps|2160p?|1080[pi]?|720p?|576p?|480p?|'
+                    r'vip|backup|bkp|multi|multi\s*audio|dolby|low|local)(?![0-9a-z])', re.I)
+
+
+def chan_key(name):
+    """(مفتاح القناة، الجودة): «|AR| beIN Sports 1 FHD» و«AR: BEIN SPORT 1 HD» قناة واحدة."""
+    t = unicodedata.normalize('NFKC', str(name or '')).lower()
+    t = t.translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789'))
+    toks = {re.sub(r'\s+', '', m.group(1)) for m in _Q_TOK.finditer(t)}
+    q = ('hevc' if toks & {'hevc', 'h265', 'h.265', 'x265'} else 'raw' if 'raw' in toks else '4k' if toks & {'4k', '8k', 'uhd', '2160', '2160p'} else
+         'fhd' if toks & {'fhd', 'fullhd', '1080', '1080p', '1080i'} else 'hd' if toks & {'hd', '720', '720p'} else
+         'sd' if toks & {'sd', 'lq', 'low', '576', '576p', '480', '480p'} else '')
+    for _ in range(2):
+        m = _CC_RE.match(t)
+        if not m or not _norm(t[m.end():]):
+            break
+        t = t[m.end():]
+    k = _norm(_Q_TOK.sub(' ', t)) or _norm(t)
+    return re.sub(r'(?<=[a-z])sports(?=\d|$|[a-z])', 'sport', k), q
+
+
+def find_channels(d, names, timeout=25, force=False):
+    """يبحث عن قنوات محددة في سيرفر واحد (تطابق اسم كامل بعد حذف الدولة والجودة، لا بحث جزئي)."""
+    items, by = _channel_list(d, timeout, force), {}
+    for it in items:
+        k, q = chan_key(it.get('name'))
+        if k:
+            by.setdefault(k, []).append((q, it))
+    rank = {'fhd': 0, 'hd': 1, '': 2, '4k': 3, 'sd': 4, 'raw': 5, 'hevc': 6}
+    out = {}
+    for n in names:
+        got = sorted(by.get(chan_key(n)[0]) or [], key=lambda x: rank.get(x[0], 9))[:5]
+        out[n] = [dict({k: v for k, v in it.items() if k in ('name', 'id', 'ext', 'cmd', 'ou', 'icon', 'cat') and v not in (None, '')}, q=q)
+                  for q, it in got]
+    return out
+
+
+# ---------------- رمز QR (لنقل بيانات السيرفر إلى الجوال) ----------------
+def qr_matrix(text):
+    """يرمّز نصاً إلى QR (وضع البايت، تصحيح خطأ L/M، حتى الإصدار 20). يعيد مصفوفة صفوف من 0/1."""
+    data = text.encode('utf-8')
+    # لكل إصدار: (رموز التصحيح للكتلة، عدد الكتل) لمستوى M ثم L
+    M = [(10, 1), (16, 1), (26, 1), (18, 2), (24, 2), (16, 4), (18, 4), (22, 4), (22, 5), (26, 5), (30, 5), (22, 8), (22, 9), (24, 9), (24, 10),
+         (28, 10), (28, 11), (26, 13), (26, 14), (26, 16), (26, 17), (28, 17), (28, 18), (28, 20), (28, 21)]
+    L = [(7, 1), (10, 1), (15, 1), (20, 1), (26, 1), (18, 2), (20, 2), (24, 2), (30, 2), (18, 4), (20, 4), (24, 4), (26, 4), (30, 4), (22, 6),
+         (24, 6), (28, 6), (30, 6), (28, 7), (28, 8), (28, 8), (28, 9), (30, 9), (30, 10), (26, 12)]
+
+    def raw_bits(v):
+        r = (16 * v + 128) * v + 64
+        if v >= 2:
+            a = v // 7 + 2
+            r -= (25 * a - 10) * a - 55
+            if v >= 7:
+                r -= 36
+        return r
+    for lvl, tab in ((0, M), (1, L)):                       # 0=M  1=L (بتات المستوى في الصيغة)
+        pick = next((v for v in range(1, 21) if len(data) + (2 if v < 10 else 3) <= raw_bits(v) // 8 - tab[v - 1][0] * tab[v - 1][1]
+                     and (v < 10 or 4 + 16 + len(data) * 8 <= (raw_bits(v) // 8 - tab[v - 1][0] * tab[v - 1][1]) * 8)), None)
+        if pick:
+            break
+    if not pick:
+        raise ValueError('النص أطول من سعة الرمز')
+    v, (ecl, nblk) = pick, tab[pick - 1]
+    total = raw_bits(v) // 8
+    cap = total - ecl * nblk
+    bits = '0100' + format(len(data), '08b' if v < 10 else '016b') + ''.join(format(b, '08b') for b in data)
+    bits += '0' * min(4, cap * 8 - len(bits))
+    bits += '0' * (-len(bits) % 8)
+    cw = [int(bits[i:i + 8], 2) for i in range(0, len(bits), 8)]
+    cw += [0xEC if i % 2 == 0 else 0x11 for i in range(cap - len(cw))]
+
+    def mul(x, y):
+        z = 0
+        for i in range(7, -1, -1):
+            z = (z << 1) ^ ((z >> 7) * 0x11D)
+            z ^= ((y >> i) & 1) * x
+        return z
+    gen, root = [0] * (ecl - 1) + [1], 1
+    for _ in range(ecl):
+        for j in range(ecl):
+            gen[j] = mul(gen[j], root) ^ (gen[j + 1] if j + 1 < ecl else 0)
+        root = mul(root, 2)
+    short, blocks, k = nblk - total % nblk, [], 0
+    for i in range(nblk):
+        dat = cw[k:k + total // nblk - ecl + (0 if i < short else 1)]
+        k += len(dat)
+        rem = [0] * ecl
+        for b in dat:
+            f = b ^ rem.pop(0)
+            rem.append(0)
+            rem = [r ^ mul(g, f) for r, g in zip(rem, gen)]
+        blocks.append((dat, rem))
+    out = [b[0][i] for i in range(max(len(b[0]) for b in blocks)) for b in blocks if i < len(b[0])]
+    out += [b[1][i] for i in range(ecl) for b in blocks]
+    n = v * 4 + 17
+    m, fn = [[0] * n for _ in range(n)], [[False] * n for _ in range(n)]
+
+    def put(x, y, d):
+        m[y][x], fn[y][x] = int(d), True
+    for i in range(n):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (n - 4, 3), (3, n - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                if 0 <= cx + dx < n and 0 <= cy + dy < n:
+                    put(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    if v > 1:
+        a = v // 7 + 2
+        step = (v * 8 + a * 3 + 5) // (a * 4 - 4) * 2
+        pos = [6] + [n - 7 - i * step for i in range(a - 1)][::-1]
+        for i, px in enumerate(pos):
+            for j, py in enumerate(pos):
+                if (i, j) not in ((0, 0), (0, a - 1), (a - 1, 0)):
+                    for dy in range(-2, 3):
+                        for dx in range(-2, 3):
+                            put(px + dx, py + dy, max(abs(dx), abs(dy)) != 1)
+
+    def fmt(mask):
+        d = lvl << 3 | mask
+        r = d
+        for _ in range(10):
+            r = (r << 1) ^ ((r >> 9) * 0x537)
+        b = (d << 10 | r) ^ 0x5412
+
+        def g(i):
+            return b >> i & 1
+        for i in range(6):
+            put(8, i, g(i))
+        put(8, 7, g(6))
+        put(8, 8, g(7))
+        put(7, 8, g(8))
+        for i in range(9, 15):
+            put(14 - i, 8, g(i))
+        for i in range(8):
+            put(n - 1 - i, 8, g(i))
+        for i in range(8, 15):
+            put(8, n - 15 + i, g(i))
+        put(8, n - 8, 1)
+    fmt(0)
+    if v >= 7:
+        r = v
+        for _ in range(12):
+            r = (r << 1) ^ ((r >> 11) * 0x1F25)
+        b = v << 12 | r
+        for i in range(18):
+            x, y = n - 11 + i % 3, i // 3
+            put(x, y, b >> i & 1)
+            put(y, x, b >> i & 1)
+    i, right = 0, n - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(n):
+            for j in range(2):
+                x = right - j
+                y = n - 1 - vert if (right + 1) & 2 == 0 else vert
+                if not fn[y][x] and i < len(out) * 8:
+                    m[y][x] = out[i >> 3] >> (7 - (i & 7)) & 1
+                    i += 1
+        right -= 2
+    masks = [lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0, lambda x, y: (x + y) % 3 == 0,
+             lambda x, y: (x // 3 + y // 2) % 2 == 0, lambda x, y: x * y % 2 + x * y % 3 == 0,
+             lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0, lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0]
+    best = None
+    for k, f in enumerate(masks):
+        t = [[m[y][x] ^ (not fn[y][x] and f(x, y)) for x in range(n)] for y in range(n)]
+        lines = [''.join(map(str, r)) for r in t] + [''.join(map(str, c)) for c in zip(*t)]
+        p = 0
+        for ln in lines:
+            p += sum(len(x.group()) - 2 for x in re.finditer(r'0{5,}|1{5,}', ln))
+            p += 40 * len(re.findall(r'(?=00001011101|10111010000)', ln))
+        p += 3 * sum(t[y][x] == t[y][x + 1] == t[y + 1][x] == t[y + 1][x + 1] for y in range(n - 1) for x in range(n - 1))
+        p += 10 * int(abs(sum(map(sum, t)) * 20 - n * n * 10) / (n * n))
+        if best is None or p < best[0]:
+            best = (p, k)
+    f = masks[best[1]]
+    for y in range(n):
+        for x in range(n):
+            if not fn[y][x]:
+                m[y][x] ^= int(f(x, y))
+    fmt(best[1])
+    return m
+
+
 # ---------------- كشف المحتوى المخصص للكبار ----------------
 _ADULT_RE = re.compile(
     r'(xxx|\badults?\b|\b18\s*\+|\+\s*18\b|\bporn|\bsex\b|\bsexy\b|erotic|playboy|brazzers|hustler|penthouse|'
@@ -2583,6 +3043,42 @@ def find_ffmpeg():
     return _find_tool('ffmpeg', get_settings().get('ffmpeg_path') or '')
 
 
+_GPU_ARGS = {
+    'h264_videotoolbox': ['-c:v', 'h264_videotoolbox', '-realtime', '1', '-b:v', '4M', '-g', '60'],
+    'h264_nvenc': ['-c:v', 'h264_nvenc', '-preset', 'p4', '-b:v', '4M', '-g', '60', '-bf', '0'],
+    'h264_qsv': ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-b:v', '4M', '-g', '60', '-bf', '0'],
+    'h264_amf': ['-c:v', 'h264_amf', '-quality', 'speed', '-b:v', '4M', '-g', '60'],
+}
+_GPU = {'ff': None, 'enc': ''}
+_GPU_LOCK = threading.Lock()
+
+
+def gpu_encoder():
+    """أول مرمّز بكرت الشاشة يعمل فعلاً على هذا الجهاز (يُجرَّب مرة واحدة على ثانية فيديو)، أو نص فارغ."""
+    ff = find_ffmpeg()
+    if not ff:
+        return ''
+    with _GPU_LOCK:
+        if _GPU['ff'] == ff:
+            return _GPU['enc']
+        order = (['h264_videotoolbox'] if sys.platform == 'darwin' else ['h264_nvenc', 'h264_qsv', 'h264_amf'])
+        kw = {'creationflags': 0x08000000} if os.name == 'nt' else {}
+        found = ''
+        for e in order:
+            try:
+                p = subprocess.run([ff, '-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=c=gray:s=1280x720:r=25:d=1',
+                                    '-vf', 'format=yuv420p', *_GPU_ARGS[e], '-f', 'mpegts', 'pipe:1'], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, **kw)
+                if p.returncode == 0 and len(p.stdout) > 2000:
+                    found = e
+                    break
+            except Exception:
+                pass
+        _GPU.update(ff=ff, enc=found)
+        log_event('ffmpeg', 'تسريع كرت الشاشة: ' + (found or 'غير متاح'))
+        return found
+
+
 def find_ffprobe():
     return _find_tool('ffprobe', get_settings().get('ffmpeg_path') or '')
 
@@ -2614,7 +3110,8 @@ def get_caps():
     return {'ffmpeg': find_ffmpeg(), 'ffprobe': find_ffprobe(), 'vlc': find_player('vlc'), 'mpv': find_player('mpv'),
             'iina': find_player('iina') if sys.platform == 'darwin' else '',
             'potplayer': find_player('potplayer') if sys.platform.startswith('win') else '',
-            'data_dir': _DATA_DIR, 'version': VERSION, 'platform': sys.platform}
+            'data_dir': _DATA_DIR, 'version': VERSION, 'platform': sys.platform, 'gpu': _GPU['enc'] if _GPU['ff'] else None,
+            'lock': os.path.exists(_LOCK_PATH)}
 
 
 def launch_external(url, player='auto', custom=''):
@@ -3199,7 +3696,7 @@ def _client_gone(conn):
         return True
 
 
-_RETRY_WAIT = (0.2, 0.8, 1.5, 2, 3, 3, 4, 5)
+_RETRY_WAIT = (0.2, 0.8, 1, 1.1, 1.3, 1.6, 2, 3, 4, 5)
 _LIVE_STALL = 8            # ثوانٍ بلا بيانات = البث متوقف (4 إذا كان البث منتظماً)
 _LIVE_GIVEUP = 60          # مدة المحاولة قبل تسليم الأمر للواجهة
 
@@ -3589,6 +4086,11 @@ body.nfs #pvVideo{width:100vw;height:100vh;max-height:100vh;border-radius:0}
 .mw{position:relative;display:inline-block}
 .mlst.on{display:flex;flex-direction:column;gap:5px;min-width:210px}
 .mlst button{text-align:start;width:100%}
+.lk header .hact,.lk main{visibility:hidden}
+#btnMy{background:var(--acc)}
+#myBar{display:flex;flex-direction:column;gap:6px;margin-bottom:6px}
+input[type=password]{background:#0b1015;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:14px}
+#lkPin{width:100%}
 .mlst hr{width:100%;border:0;border-top:1px solid var(--line);margin:2px 0}
 #bellm{right:auto;left:0;width:min(380px,86vw);max-height:60vh;overflow:auto;white-space:normal}
 #bellm .al{padding:7px 4px;border-bottom:1px solid var(--line);font-size:13px;cursor:pointer}
@@ -3649,6 +4151,8 @@ body.compact #inCard{display:none}
   </div>
   <div class="hact">
     <button class="sec" id="btnCompact" title="إخفاء/إظهار خانة الإدخال لإعطاء الجدول مساحة أكبر">⬍ تكبير الجدول</button>
+    <button id="btnMy" title="قنواتك المختارة من كل السيرفرات، مع الانتقال التلقائي لسيرفر آخر عند الانقطاع">📺 قنواتي</button>
+    <button class="sec" id="btnLock" style="display:none" title="قفل البرنامج الآن">🔒 قفل</button>
     <button class="sec" id="btnPriv" title="إخفاء أسماء المستخدمين وكلمات المرور عند مشاركة الشاشة">🙈 إخفاء البيانات</button>
     <span style="position:relative"><button class="sec" id="btnBell" title="التنبيهات: اشتراكات تقترب من الانتهاء وسيرفرات توقفت">🔔 <span id="bellN"></span></button><div class="menu" id="bellm"></div></span>
     <button class="sec" id="btnLog" title="سجل التشخيص">🧾 السجل</button>
@@ -3783,6 +4287,7 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
       <select id="pvSrv" title="تبديل السيرفر مع بقاء البحث والقسم" style="max-width:190px"></select>
       <span class="small ltr sec-t" id="pvHost" style="flex:1;overflow:hidden;text-overflow:ellipsis;min-width:60px"></span>
       <button class="sec" id="pvFav" title="إضافة/إزالة من المفضلة">☆</button>
+      <button class="sec" id="pvMyAdd" title="أضف القناة إلى «قنواتي»، وستبحث الأداة عنها في بقية سيرفراتك">＋ قنواتي</button>
       <button class="sec" id="pvTx" title="تحويل لحظي عبر ffmpeg (للترميزات غير المدعومة)">🎞 تحويل</button>
       <button class="sec" id="pvPip" title="صورة داخل صورة">PiP</button>
       <button class="sec" id="pvFs" title="ملء الشاشة (F)">⛶</button>
@@ -3803,6 +4308,7 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
       </div>
       <div class="mlist">
         <div class="tabs" id="pvTabs">
+          <button class="tab" data-k="my" style="display:none">📺 قنواتي</button>
           <button class="tab sel" data-k="live">📺 مباشر</button>
           <button class="tab" data-k="vod">🎬 أفلام</button>
           <button class="tab" data-k="series">📂 مسلسلات</button>
@@ -3810,6 +4316,11 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
           <button class="tab" data-k="recent">🕘</button>
           <button class="tab" data-k="all" title="بحث شامل في القنوات والأفلام والمسلسلات">🔎 الكل</button>
           <button class="tab" data-k="res" title="نتائج البحث في محتوى السيرفرات">📋 النتائج</button>
+        </div>
+        <div id="myBar" style="display:none">
+          <div class="row2"><input type="text" id="myNew" placeholder="أضف قنوات: beIN Sports 1، MBC 1"><button id="myAdd" title="بحث في كل السيرفرات الشغالة">➕</button></div>
+          <div class="row2" id="mySrcRow" style="display:none"><select id="mySrc" title="السيرفر المستخدم لهذه القناة — يمكنك التبديل يدوياً" style="flex:1;min-width:0"></select><button class="sec" id="myUp" title="للأعلى">▲</button><button class="sec" id="myDn" title="للأسفل">▼</button><button class="danger" id="myDel" title="حذف من قنواتي">✕</button></div>
+          <div class="small" id="myMsg"></div>
         </div>
         <button class="sec" id="pvBack" style="display:none">↪ رجوع لقائمة المسلسلات</button>
         <div class="row2"><input type="search" id="pvQ" placeholder="ابحث..."><button class="sec" id="pvRefresh" title="إعادة جلب القوائم من السيرفر">🔄</button><button class="sec" id="pvGroups" title="إظهار / إخفاء المجموعات">👁</button></div>
@@ -3822,6 +4333,24 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
 </div>
 
 <div class="menu" id="fmenu"></div>
+
+<div class="ov" id="qrm" style="z-index:350"><div class="modal sm" style="max-width:460px">
+  <div class="mhead"><b>📱 إرسال إلى الجوال</b><span style="flex:1"></span><button class="danger" id="qrClose">إغلاق ✕</button></div>
+  <div class="mpad" style="text-align:center">
+    <select id="qrKind" style="width:100%"></select>
+    <div id="qrBox" style="background:#fff;border-radius:10px;padding:14px;margin:12px auto;max-width:340px"></div>
+    <div class="hint" style="text-align:start">صوّر الرمز بكاميرا الجوال أو التلفاز، ثم انسخ النص إلى تطبيق المشاهدة. الرمز يحتوي بيانات الاشتراك كاملة، فلا تعرضه أمام الآخرين.</div>
+  </div>
+</div></div>
+
+<div class="ov" id="lockm" style="z-index:900"><div class="modal sm" style="max-width:420px">
+  <div class="mhead"><b>🔒 البيانات مقفلة</b></div>
+  <div class="mpad">
+    <div class="fld"><label>اكتب الرقم السري لفتح قائمتك</label><input type="password" id="lkPin" autocomplete="off"></div>
+    <div class="small" id="lkMsg" style="min-height:20px;color:var(--warn)"></div>
+    <div class="row"><button id="lkGo">فتح</button><button class="sec" id="lkForgot">نسيت الرقم</button></div>
+  </div>
+</div></div>
 
 <div class="ov" id="clnm"><div class="modal sm">
   <div class="mhead"><b>🧽 تنظيف مقترح</b><span style="flex:1"></span><button class="danger" id="clnClose">إغلاق ✕</button></div>
@@ -3926,7 +4455,7 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
     <b id="secProxy">🌐 بروكسي لتجاوز الحجب (اختياري)</b>
     <div class="hint">يُطبَّق فوراً على كل اتصالات البرنامج، ولا يحتاج زر «حفظ».</div>
     <div class="row">
-    <input type="text" id="proxy" class="ltr" placeholder="http://user:pass@host:port" style="flex:1 1 180px;min-width:0">
+    <input type="text" id="proxy" class="ltr" placeholder="http://host:port أو socks5://host:port" style="flex:1 1 180px;min-width:0">
     <button class="sec" id="btnProxy">تفعيل واختبار</button>
     <select id="proxyCC" title="الدولة المفضّلة للبروكسي التلقائي">
       <option value="any">أي دولة</option>
@@ -3955,7 +4484,13 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
     </select></div>
     <label class="opt"><input type="checkbox" id="sDirect"> أرسل الرابط المباشر للسيرفر للمشغّل الخارجي (بدل الوسيط المحلي) عند عدم استخدام VPN</label>
     <div class="fld"><label>مسار ffmpeg (اختياري — يُكتشف تلقائياً)</label><input type="text" id="sFfmpeg" class="ltr" placeholder="/opt/homebrew/bin/ffmpeg"></div>
+    <label class="opt"><input type="checkbox" id="sGpu"> تسريع التحويل بكرت الشاشة إن كان مدعوماً (يخفف الحمل عن المعالج)</label>
     <div class="hint" id="sCaps"></div>
+    <hr style="border-color:var(--line)">
+    <b>🔒 قفل البيانات برقم سري</b>
+    <div class="hint">يشفّر السيرفرات والنسخ الاحتياطية والسجل على هذا الجهاز، ويُطلب الرقم عند كل فتح. إذا نسيت الرقم فلا يمكن استعادة القائمة، فاحتفظ بنسخة «حفظ مشروع» في مكان آمن. الأفضل 6 خانات أو أكثر.</div>
+    <div class="row"><input type="password" id="sPin" placeholder="الرقم السري" autocomplete="new-password" style="width:150px"><input type="password" id="sPin2" placeholder="أعد كتابته" autocomplete="new-password" style="width:150px"><button class="sec" id="sLockGo">تفعيل القفل</button><span class="small" id="sLockMsg"></span></div>
+    <hr style="border-color:var(--line)">
     <div class="hint ltr" id="sDir" style="margin-top:6px"></div>
     <div class="row"><button class="sec" id="sUpdNow">🔄 التحقق من التحديثات الآن</button><button class="sec" id="sRestore">🕘 استعادة جلسة سابقة</button></div>
     <div class="row"><button id="sSave">حفظ</button></div>
@@ -4513,8 +5048,7 @@ async function retryViaProxy(failed){
   if(!failed.length) return;
   const manual = ($('#proxy').value || '').trim();
   let proxies = [];
-  if(/^socks/i.test(manual)) toast('بروكسي SOCKS غير مدعوم — استخدم صيغة http://host:port. سأجرّب بروكسيات أخرى', null, null, 6000);
-  else if(manual) proxies.push(manual);
+  if(manual) proxies.push(manual);
   msg(`جاري تجهيز بروكسيات VPN لإعادة تجربة ${failed.length} سيرفراً...`);
   try{
     const pr = await api('/api/find_proxies', {country:'us', count:6});
@@ -5002,7 +5536,7 @@ let pv = null, pvTimers = {};
 const sk = () => favKey(pv.r);
 const kindOf = it => (it && it.kind) || (pv.view==='episodes' ? 'series' : (pv.tab==='fav'||pv.tab==='recent') ? 'live' : pv.tab);
 const itemKey = it => it.ou || it.cmd || (kindOf(it)+':'+it.id);
-const tabKinds = () => ((pv.type==='xtream') ? ['live','vod','series','fav','recent','all'] : ['live','fav','recent']).concat(pv.results ? ['res'] : []);
+const tabKinds = () => pv.myMode ? ['my'] : ((pv.type==='xtream') ? ['live','vod','series','fav','recent','all'] : ['live','fav','recent']).concat(pv.results ? ['res'] : []);
 // المجموعات المخفية لكل سيرفر — تُقرأ أول مرة من userState القادم من iptvnator
 function hiddenOf(r){
   if(!r) return {live:[], vod:[], series:[]};
@@ -5052,6 +5586,7 @@ function pvStop(keepTimers){
   v.onerror = v.onplaying = v.onloadedmetadata = v.ontimeupdate = v.onended = v.onstalled = v.onpause = v.onplay = null; try{ v.playbackRate = 1; }catch(e){}
 }
 function pvClose(){
+  if(pv && pv.myMode) myLeave();
   try{ if(document.fullscreenElement) document.exitFullscreen(); }catch(e){}
   pvStop(); keepAwake(false); $('#ov').classList.remove('on'); pv = null; $('#pvStats').classList.remove('on'); saveSoon();
 }
@@ -5109,12 +5644,13 @@ async function ensureLoaded(k){
   }catch(e){ pvMsg('تعذّر تحميل هذا القسم.'); }
 }
 function tabLabels(){
-  const base = {live:'📺 مباشر',vod:'🎬 أفلام',series:'📂 مسلسلات',fav:'⭐',recent:'🕘',all:'🔎 الكل',res:'📋 النتائج'};
+  const base = {my:'📺 قنواتي', live:'📺 مباشر',vod:'🎬 أفلام',series:'📂 مسلسلات',fav:'⭐',recent:'🕘',all:'🔎 الكل',res:'📋 النتائج'};
   const kinds = tabKinds();
   [...$('#pvTabs').children].forEach(b => {
     const k = b.dataset.k; b.style.display = kinds.includes(k) ? '' : 'none';
     let n = ''; if(pv && pv.data && pv.data[k] && pv.data[k].loaded) n = ` (${pv.data[k].items.length})`;
-    if(k==='fav') n = ` (${(UI.favs[sk()]||[]).length})`;
+    if(k==='my') n = ` (${(UI.my||[]).length})`;
+    if(k==='fav' && !pv.myMode) n = ` (${(UI.favs[sk()]||[]).length})`;
     if(k==='res') n = ` (${(pv && pv.results || []).length})`;
     b.textContent = base[k] + n;
   });
@@ -5123,7 +5659,7 @@ function tabLabels(){
 // ---- فتح المشغّل ----
 async function openPlayer(r, keep){
   migrateFavs(r);
-  pvStop();
+  pvStop(); if(pv && pv.myMode) myLeave();
   const t = r.type||'xtream';
   pv = {r, type:t, sid:'', results:(keep && keep.results) ? keep.results.map(m => Object.assign({}, m, {kind:m.kind||'live'})) : null, tab:'live', view:'list', curSeries:null, episodes:[], cur:null, list:[], data:null, player:null, hls:null,
         tries:0, att:0, started:false, txTried:false, forceTx:false, mode:''};
@@ -5176,6 +5712,7 @@ async function switchTab(k, keep){
   }
 }
 function curItems(){
+  if(pv.myMode) return (UI.my||[]).map(c => ({id:'my'+c.id, my:c.id, kind:'live', name:c.name, icon:c.icon||'', n:mySources(c).length}));
   if(pv.view==='episodes') return pv.episodes;
   if(pv.tab==='fav') return UI.favs[sk()] || [];
   if(pv.tab==='recent') return UI.recents[sk()] || [];
@@ -5230,7 +5767,8 @@ function buildList(){
   $('#pvEmpty').textContent = out.length ? '' : (pv.tab==='fav' ? 'لا توجد مفضلة بعد — اضغط ☆ أثناء التشغيل.' : pv.tab==='recent' ? 'لا يوجد سجل مشاهدة بعد.' : 'لا يوجد شيء مطابق.');
   drawVirtual();
 }
-const isFav = it => (UI.favs[sk()]||[]).some(x => itemKey(x)===itemKey(it) && kindOf(x)===kindOf(it));
+const isFav = it => !it.my && (UI.favs[sk()]||[]).some(x => itemKey(x)===itemKey(it) && kindOf(x)===kindOf(it));
+const sameItem = (a, b) => (a.my || b.my) ? a.my===b.my : itemKey(a)===itemKey(b) && kindOf(a)===kindOf(b);
 let vdQ = false;
 function drawVirtual(){
   if(!pv) return;
@@ -5241,9 +5779,9 @@ function drawVirtual(){
   for(let i=a;i<b;i++){
     const e = pv.list[i];
     if(e.h){ html += `<div class="ch hdr" style="top:${i*RH}px">${esc(e.text)}</div>`; continue; }
-    const it = e.it, folder = isFolder(it), sel = pv.cur && itemKey(pv.cur)===itemKey(it) && kindOf(pv.cur)===kindOf(it) && !folder;
+    const it = e.it, folder = isFolder(it), sel = pv.cur && sameItem(pv.cur, it) && !folder;
     const pre = (pv.tab==='all' || pv.tab==='res') && pv.view==='list' ? (KI[it.kind]||'') : (folder ? '📂 ' : '');
-    html += `<div class="ch ${sel?'sel':''}" style="top:${i*RH}px" data-i="${i}">${it.icon?`<img loading="lazy" src="${esc(it.icon)}" onerror="this.remove()" alt="">`:''}<span class="tx">${pre}${it.num&&pv.view==='episodes'?esc(it.num)+'. ':''}${esc(it.name)}</span>${isFav(it)?'<span class="rt">★</span>':''}${it.rating?`<span class="rt">${esc(it.rating)}</span>`:''}</div>`;
+    html += `<div class="ch ${sel?'sel':''}" style="top:${i*RH}px" data-i="${i}">${it.icon?`<img loading="lazy" src="${esc(it.icon)}" onerror="this.remove()" alt="">`:''}<span class="tx">${pre}${it.num&&pv.view==='episodes'?esc(it.num)+'. ':''}${esc(it.name)}</span>${isFav(it)?'<span class="rt">★</span>':''}${it.rating?`<span class="rt">${esc(it.rating)}</span>`:''}${it.my?`<span class="rt" style="color:${it.n?'var(--mute)':'var(--bad)'}" title="عدد المصادر المتاحة">${it.n||'لا يوجد'}</span>`:''}</div>`;
   }
   $('#pvSp').innerHTML = html;
 }
@@ -5252,6 +5790,7 @@ $('#pvChs').addEventListener('scroll', () => { if(vdQ) return; vdQ = true; reque
 async function onItemClick(i){
   const e = pv.list[i]; if(!e || e.h) return;
   const it = e.it;
+  if(pv.myMode) return playMy(it.my);
   if(isFolder(it)){
     pv.allQ = $('#pvQ').value;
     pv.curSeries = it; pvMsg('جاري جلب حلقات: '+it.name);
@@ -5279,7 +5818,9 @@ function addRecent(it){
   const i = l.findIndex(y => itemKey(y)===itemKey(x)); if(i>=0) l.splice(i,1);
   l.unshift(x); if(l.length>30) l.length = 30; saveSoon();
 }
-function updateFavBtn(){ $('#pvFav').textContent = (pv && pv.cur && isFav(pv.cur)) ? '★' : '☆'; }
+function updateFavBtn(){
+  $('#pvMyAdd').style.display = pv && !pv.myMode && pv.cur && isLiveItem(pv.cur) ? '' : 'none';
+  $('#pvFav').textContent = (pv && pv.cur && isFav(pv.cur)) ? '★' : '☆'; }
 function toggleFav(){
   if(!(pv && pv.cur)) return toast('اختر عنصراً أولاً');
   const k = sk(); const l = (UI.favs[k] = UI.favs[k] || []); const it = pv.cur;
@@ -5292,7 +5833,7 @@ async function playItem(it, opts){
   opts = opts || {};
   pvStop();
   pv.cur = it; pv.tries = 0; pv.att = 0; pv.started = false; pv.played = 0; pv.badAt = 0; pv.hadStall = false; pv.again = false; pv.decErr = 0; pv.resumeAt = 0; pv.base = 0; pv.recovering = false; pv.txTried = false; pv.forceTx = !!opts.tx; pv.noDirect = false; pv.curIdx = pv.list.findIndex(e => e.it===it);
-  addRecent(it); drawVirtual(); updateFavBtn(); loadExtra(it);
+  if(!it.my){ pv.my = null; addRecent(it); } drawVirtual(); updateFavBtn(); loadExtra(it);
   startAttempt(it);
 }
 async function loadExtra(it){
@@ -5393,6 +5934,7 @@ async function startAttempt(it){
     const ahead = bufAhead(v);
     if(Math.abs(v.currentTime-lastT) >= (nudged ? 0.6 : 0.01)){
       lastT = v.currentTime; still = 0; nudged = 0; pv.played++; pv.runOk = (pv.runOk||0)+1;
+      if(it.my && pv.runOk === 10) myGood();
       if(pv.runOk >= 20){ pv.tries = 0; pv.badAt = 0; if(pv.runOk % 300 === 0) pv.decErr = 0; }
       if(told){ told = false; pvMsg('يعمل: '+(it.name||'')); }
       if(live && pv.mode!=='hls'){                          // مخزون صغير: إبطاء غير ملحوظ حتى يتكوّن مخزون يغطي أي انقطاع
@@ -5404,7 +5946,7 @@ async function startAttempt(it){
     still++; pv.runOk = 0; if(still > 1) pv.hadStall = true;
     if((pv.mode==='mpegts' || /^transcode/.test(pv.mode) || pv.mode==='hls') && (ahead > 0.6 || v.buffered.length > 1) && still % 3 === 0 && nudged < 4){ nudged++; nudge(v); lastT = v.currentTime; }
     if(still === 3 && ahead < 0.6){ told = true; pvMsg('⏳ السيرفر توقف عن الإرسال — جاري إعادة الوصل تلقائياً...'); }
-    const lim = ahead > 1 ? 16 : pv.mode==='vod-direct' ? (v.seeking ? 15 : 8) : pv.mode==='hls' ? 40 : live ? 45 : 65;
+    const lim = it.my && myOthers() ? 9 : ahead > 1 ? 16 : pv.mode==='vod-direct' ? (v.seeking ? 15 : 8) : pv.mode==='hls' ? 40 : live ? 45 : 65;
     if(still >= lim){ still = 0; onFail(it, 'stall'); }
   }, 1000);
   clearTimeout(pvTimers.start);
@@ -5413,10 +5955,10 @@ async function startAttempt(it){
   const onTimeout = () => {
     if(!(pv && pv.cur===it && !pv.started)) return;
     const gotData = v.readyState >= 2 || (v.buffered && v.buffered.length) || (pv.player && pv.player.statisticsInfo && pv.player.statisticsInfo.speed > 0);
-    if(gotData && !extended){ extended = true; pvTimers.start = setTimeout(onTimeout, 15000); return; }   // البيانات تصل — امنحه وقتاً إضافياً
+    if(gotData && !extended){ extended = true; pvTimers.start = setTimeout(onTimeout, it.my && myOthers() ? 6000 : 15000); return; }   // البيانات تصل — امنحه وقتاً إضافياً
     onFail(it, 'timeout');
   };
-  pvTimers.start = setTimeout(onTimeout, direct ? 9000 : 25000);
+  pvTimers.start = setTimeout(onTimeout, direct ? 9000 : it.my && myOthers() ? 12000 : 25000);
   if(!pv.played) pvMsg('جاري التشغيل: ' + (it.name||''));
   try{
     if(pv.forceTx){ await playTranscode(it, url); return; }
@@ -5484,6 +6026,7 @@ async function playTranscode(it, url){
   if(live) await playTs(v, turl, true, it); else { v.src = turl; try{ await v.play(); }catch(e){} }
 }
 async function onDecodeFail(it, att, url){
+  if(pv && pv.cur===it && it.my && !pv.txTried && mySwitch('decode')) return;
   if(!pv || pv.cur!==it || pv.txTried) { if(pv && pv.cur===it) pvMsg('الترميز غير مدعوم داخل الأداة — استخدم «فتح خارجياً».'); return; }
   if(!CAPS.ffmpeg){ pvMsg('الترميز غير مدعوم (HEVC/AC3...). ثبّت ffmpeg لتفعيل التحويل اللحظي، أو استخدم «فتح خارجياً».'); return; }
   if(!isLiveItem(it)) pv.resumeAt = $('#pvVideo').currentTime || pv.resumeAt;
@@ -5509,6 +6052,7 @@ function recoverPlay(it, why){
 async function onFail(it, why){
   if(!pv || pv.cur!==it) return;
   clearTimeout(pvTimers.start);
+  if(it.my && mySwitch(why)) return;
   const live = isLiveItem(it), atts = attemptsOf(it);
   if(pv.played >= 3 && recoverPlay(it, why)) return;
   const again = (ms) => { pvStop(); pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, ms); };
@@ -5700,6 +6244,7 @@ document.addEventListener('click', e => {
 $('#pvPip').onclick = async () => { try{ const v=$('#pvVideo'); document.pictureInPictureElement ? await document.exitPictureInPicture() : await v.requestPictureInPicture(); }catch(e){ toast('صورة داخل صورة غير متاحة الآن'); } };
 $('#pvVideo').addEventListener('volumechange', () => { if(pv){ UI.vol = $('#pvVideo').volume; saveSoon(); } });
 $('#pvRefresh').onclick = async () => {
+  if(pv && pv.myMode) return mySync(UI.my||[], true);
   if(!pv) return; pvMsg('جاري إعادة جلب القوائم من السيرفر...'); delete PVC[sk()];
   pv.forceLists = true;
   let err=''; try{ err = await loadContent(true); }catch(e){ err='تعذر الجلب'; }
@@ -5725,7 +6270,7 @@ $('#pvExt').onclick = async () => {
 };
 function pvStep(d){
   if(!pv || !pv.list.length) return;
-  let i = (pv.cur ? pv.list.findIndex(e => e.it && itemKey(e.it)===itemKey(pv.cur)) : -1) + d;
+  let i = (pv.cur ? pv.list.findIndex(e => e.it && sameItem(e.it, pv.cur)) : -1) + d;
   while(i>=0 && i<pv.list.length && pv.list[i].h) i += d;
   if(i<0 || i>=pv.list.length) return;
   const box = $('#pvChs'); box.scrollTop = Math.max(0, i*RH - box.clientHeight/2);
@@ -6144,8 +6689,9 @@ async function openDetails(r){
   const deep = r.deepRes ? `<h4>الفحص العميق: <span class="b ${(QL[r.quality]||[])[1]||''}">${(QL[r.quality]||['—'])[0]}</span> <span class="small">${esc(r.deepMsg||'')}</span></h4><table class="tbl2"><tr><th>القناة</th><th>نجح</th><th>TTFB</th><th>kbps</th><th>ملاحظة</th></tr>${(r.deepRes.samples||[]).map(s => `<tr><td>${s.pref?'<span title="من قنواتك المحددة">📌</span> ':''}${esc(s.name||'')}</td><td>${s.ok?'✅':'❌'}</td><td>${s.ttfb!=null?esc(s.ttfb)+' ms':'—'}</td><td>${esc(s.kbps ?? '—')}</td><td>${esc(s.why||'')}</td></tr>`).join('')}</table>` : '';
   $('#dtBody').innerHTML = `<div class="mgrid">${base}</div><div id="dtExtra" class="small">⏳ جاري جلب التفاصيل من السيرفر...</div>${deep}
     ${hist ? `<h4>سجل الفحوص</h4><table class="tbl2"><tr><th>الوقت</th><th>الحالة</th><th>الانتهاء</th><th>الاستجابة</th></tr>${hist}</table>` : ''}
-    <div class="row" style="margin-top:12px"><button id="dtDeep" class="sec">⚡ فحص بث فعلي الآن</button><button id="dtUa" class="sec">🪪 هوية المشغّل: ${esc(uaName(r.ua))}</button></div>`;
+    <div class="row" style="margin-top:12px"><button id="dtDeep" class="sec">⚡ فحص بث فعلي الآن</button><button id="dtQr" class="sec">📱 إرسال إلى الجوال</button><button id="dtUa" class="sec">🪪 هوية المشغّل: ${esc(uaName(r.ua))}</button></div>`;
   $('#dtUa').onclick = () => openUa([r]);
+  $('#dtQr').onclick = () => openQr(r);
   const okb = $('#dtOk'); if(okb) okb.onclick = () => { setQOk([r], !r.qOk); openDetails(r); };
   const ua1 = $('#dtUnAdult'); if(ua1) ua1.onclick = () => { unAdult([r], true); openDetails(r); };
   const ua3 = $('#dtAddAdult'); if(ua3) ua3.onclick = () => { addAdult([r]); openDetails(r); };
@@ -6208,7 +6754,8 @@ document.addEventListener('click', e => {
   if(!b) return;
   const m = $('#'+id); m.style.left = m.style.right = m.style.marginTop = ''; m.classList.toggle('on');
   if(m.classList.contains('on')){ const rc = m.getBoundingClientRect(); if(rc.left < 6){ m.style.left = '0'; m.style.right = 'auto'; } else if(rc.right > innerWidth-6){ m.style.right = '0'; m.style.left = 'auto'; }
-    const over = rc.bottom - innerHeight + 8; if(over > 0) m.style.marginTop = -Math.min(over, rc.top-8) + 'px'; }
+    const over = rc.bottom - innerHeight + 8; const bt = b.getBoundingClientRect().top;
+    if(over > 0) m.style.marginTop = (bt - rc.height > 8 ? -(rc.bottom - bt + 4) : -Math.min(over, rc.top-8)) + 'px'; }
 });
 
 // ---------------- إخفاء البيانات عند مشاركة الشاشة ----------------
@@ -6303,6 +6850,204 @@ $('#btnClean').onclick = () => { if(!rows.length) return toast('لا توجد س
 $('#clnExp').oninput = $('#clnOff').oninput = drawClean; $('#clnList').onchange = cntClean; $('#clnClose').onclick = () => closeOv('#clnm');
 $('#clnGo').onclick = () => { const ids = [...document.querySelectorAll('#clnList .cl:checked')].map(x => +x.value); closeOv('#clnm'); delRows(ids); };
 
+// ---------------- قنواتي: قائمة واحدة من كل السيرفرات ----------------
+// UI.my = [{id, name, icon, srcs:[{k:مفتاح السيرفر, id, name, ext, cmd, ou, q, ok, bad}]}]
+const rowOfKey = k => rows.find(r => favKey(r)===k);
+const Q_PTS = {fhd:12, hd:10, '4k':4, sd:0, hevc:-6, raw:-6};
+function mySources(c){                                         // المصادر المتاحة، الأفضل أولاً
+  const now = Date.now(), out = [];
+  for(const x of c.srcs||[]){
+    const r = rowOfKey(x.k); if(!r || !['ok','pending'].includes(grp(r.state))) continue;
+    let p = (scoreOf(r) ?? 20) + (Q_PTS[x.q] ?? 6);
+    if(x.pin) p += 200;
+    if(x.ok && now-x.ok < 7*864e5) p += 25;
+    if(x.bad){ const m = (now-x.bad)/60000; if(m < 10) p -= 120; else if(m < 1440 && !(x.ok > x.bad)) p -= 25; }
+    out.push({x, r, p});
+  }
+  return out.sort((a,b) => b.p-a.p);
+}
+const myChan = id => (UI.my||[]).find(c => c.id===id);
+const srcId = x => x.k+'|'+(x.ou||x.cmd||x.id);
+function myOthers(){ return !!(pv && pv.my && mySources(pv.my.c).some(s => !pv.my.tried.has(srcId(s.x)))); }
+async function openMy(){
+  pvStop();
+  pv = {r:{host:'', username:''}, type:'xtream', sid:'', myMode:true, results:null, tab:'my', view:'list', curSeries:null, episodes:[], cur:null, list:[], data:{live:{cats:{},items:[],loaded:true}}, player:null, hls:null, tries:0, att:0, started:false, txTried:false, forceTx:false, mode:''};
+  $('#pvHost').textContent = ''; $('#pvInfo').innerHTML = ''; $('#pvBack').style.display = 'none'; $('#pvQ').value = '';
+  $('#pvSrv').style.display = $('#pvCat').style.display = $('#pvGroups').style.display = $('#pvFav').style.display = 'none';
+  $('#myBar').style.display = ''; $('#mySrcRow').style.display = 'none'; $('#pvTx').style.display = CAPS.ffmpeg ? '' : 'none';
+  $('#ov').classList.add('on'); tabLabels(); [...$('#pvTabs').children].forEach(t => t.classList.toggle('sel', t.dataset.k==='my')); buildList(); updateFavBtn();
+  $('#pvEmpty').textContent = (UI.my||[]).length ? '' : 'اكتب أسماء قنواتك في الأعلى ثم ➕، أو شغّل أي قناة من سيرفر واضغط «＋ قنواتي».';
+  pvMsg((UI.my||[]).length ? 'اختر قناة — تبدأ من أفضل سيرفر، وإذا انقطعت تنتقل الأداة إلى غيره وحدها.' : 'قائمتك فارغة.');
+}
+function myLeave(){ $('#myBar').style.display = 'none'; $('#pvSrv').style.display = $('#pvGroups').style.display = $('#pvFav').style.display = ''; }
+function mySrcList(){
+  const m = pv && pv.my; $('#mySrcRow').style.display = pv && pv.myMode && m ? '' : 'none'; if(!m) return;
+  $('#mySrc').innerHTML = mySources(m.c).map(({x,r}) => `<option value="${esc(srcId(x))}" ${m.x && srcId(m.x)===srcId(x)?'selected':''}>${esc(nameOf(r))}${r.username ? ' · '+esc(UI.priv ? '•••' : r.username) : ''}${x.q ? ' — '+esc(x.q.toUpperCase()) : ''}${x.pin ? ' 📌' : ''}</option>`).join('');
+}
+async function playMy(id, sid){
+  const c = myChan(id); if(!c || !pv) return;
+  if(!pv.my || pv.my.c!==c || sid) pv.my = {c, tried:new Set(), rounds:0, x:null};
+  const m = pv.my, list = mySources(c);
+  const s = sid ? list.find(q => srcId(q.x)===sid) : list.find(q => !m.tried.has(srcId(q.x)));
+  if(!s){
+    pvStop(); pv.cur = {id:'my'+id, my:id, kind:'live', name:c.name}; drawVirtual(); mySrcList();
+    pvMsg(list.length ? 'لا يعمل أي مصدر لهذه القناة الآن.' : 'لا يوجد سيرفر يعمل فيه هذه القناة — اضغط 🔄 للبحث عنها من جديد.'); return;
+  }
+  m.tried.add(srcId(s.x)); m.x = s.x;
+  const me = pv, tok = m.tok = {};
+  pvStop(); pv.cur = null;
+  pvMsg(`جاري التشغيل من ${nameOf(s.r)}...`);
+  let reg; try{ reg = await regSrv(s.r); }catch(e){ return pvMsg('تعذر تجهيز السيرفر.'); }
+  if(pv!==me || pv.my!==m || m.tok!==tok) return;
+  pv.r = s.r; pv.type = s.r.type||'xtream'; pv.sid = reg;
+  $('#pvHost').textContent = nameOf(s.r);
+  mySrcList();
+  playItem({id:s.x.id, name:c.name, kind:'live', ext:s.x.ext||'', cmd:s.x.cmd, ou:s.x.ou, icon:c.icon||'', my:id});
+}
+// انقطعت القناة: انتقل إلى السيرفر التالي. يعيد false إذا لم يوجد بديل، فيستمر التعافي المعتاد على السيرفر نفسه
+function mySwitch(why){
+  const m = pv.my; if(!m || pv.recovering) return !!(m && pv.recovering);
+  const from = m.x, has = mySources(m.c).length;
+  if(from) from.bad = Date.now();
+  if(!myOthers()){
+    if(has < 2) return false;
+    if(++m.rounds > 60){ pvStop(); pvMsg('لا يعمل أي مصدر لهذه القناة الآن — جرّبها لاحقاً.'); return true; }
+    m.tried.clear();                                          // جُرّبت كلها: أعد الدورة بعد مهلة متزايدة
+    pv.recovering = true; pvStop(); const w = Math.min(30, 3*m.rounds); pvMsg(`لا يعمل أي مصدر حالياً — إعادة المحاولة بعد ${w} ث...`);
+    pvTimers.re = setTimeout(() => { if(pv && pv.my===m) playMy(m.c.id); }, w*1000); return true;
+  }
+  pv.recovering = true; pvStop();
+  const nx = mySources(m.c).find(s => !m.tried.has(srcId(s.x)));
+  toast(`🔀 انقطعت من ${from ? nameOf(rowOfKey(from.k)||{host:''}) : ''} — الانتقال إلى ${nameOf(nx.r)}`, null, null, 4000);
+  pvMsg(`انتقال تلقائي إلى ${nameOf(nx.r)}...`);
+  try{ api('/api/log', {op:'add', msg:`قنواتي «${m.c.name}»: انتقال تلقائي — ${why}`}); }catch(e){}
+  pvTimers.re = setTimeout(() => { if(pv && pv.my===m) playMy(m.c.id); }, 200);
+  return true;
+}
+function myGood(){                                            // المصدر يعمل فعلاً: تذكّره، وافتح المجال للبقية من جديد
+  const m = pv.my; if(!m || !m.x) return;
+  m.x.ok = Date.now(); delete m.x.bad; m.rounds = 0; m.tried = new Set([srcId(m.x)]); saveSoon();
+}
+let mySyncing = false;
+async function mySync(chs, force){                           // يبحث عن القنوات في كل السيرفرات الشغالة
+  const list = rows.filter(r => grp(r.state)==='ok'), say = t => { $('#myMsg').textContent = t; };
+  if(!chs.length) return;
+  if(!list.length){ say('لا توجد سيرفرات شغالة — افحص السيرفرات أولاً.'); return; }
+  if(mySyncing) return toast('البحث جارٍ بالفعل');
+  mySyncing = true; let i = 0, done = 0, fail = 0;
+  say(`🔎 البحث في ${list.length} سيرفر...`);
+  async function w(){
+    while(i < list.length){
+      const r = list[i++], k = favKey(r);
+      try{
+        const o = await api('/api/mychan', checkPayload(r, {names:chs.map(c => c.name), force:!!force, timeout:25}));
+        if(o.found) chs.forEach(c => {
+          const old = new Map((c.srcs||[]).filter(x => x.k===k).map(x => [srcId(x), x]));
+          const got = (o.found[c.name]||[]).map(x => { const n = {k, id:x.id, name:x.name, ext:x.ext, cmd:x.cmd, ou:x.ou, q:x.q}; const p = old.get(srcId(n)); return p ? Object.assign(p, n) : n; });
+          // مصدر مثبّت أو أضافه المستخدم بنفسه يبقى حتى لو اختلف اسمه
+          old.forEach((x, id) => { if((x.pin || x.own) && !got.some(g => srcId(g)===id)) got.push(x); });
+          c.srcs = (c.srcs||[]).filter(x => x.k!==k).concat(got);
+          if(!c.icon){ const ic = (o.found[c.name]||[]).find(x => x.icon); if(ic) c.icon = ic.icon; }
+        }); else fail++;
+      }catch(e){ fail++; }
+      done++; say(`🔎 البحث: ${done}/${list.length}`);
+      if(pv && pv.myMode) buildList();
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(6, list.length)}, w));
+  mySyncing = false; saveSoon();
+  const none = chs.filter(c => !mySources(c).length).map(c => c.name);
+  say(`✅ انتهى البحث في ${list.length} سيرفر${fail ? ` (${fail} لم يرد)` : ''}${none.length ? ` — لم أجد: ${none.slice(0,5).join('، ')}` : ''}`);
+  if(pv && pv.myMode){ buildList(); tabLabels(); mySrcList(); }
+}
+function myAddChan(name, src, icon){
+  UI.my = UI.my || [];
+  let c = UI.my.find(x => jnorm(x.name)===jnorm(name));
+  const isNew = !c;
+  if(!c){ c = {id:Date.now().toString(36)+Math.random().toString(36).slice(2,6), name:String(name).trim(), icon:icon||'', srcs:[]}; UI.my.push(c); }
+  if(src && !c.srcs.some(x => srcId(x)===srcId(src))) c.srcs.push(src);
+  saveSoon(); return [c, isNew];
+}
+$('#btnMy').onclick = openMy;
+$('#myAdd').onclick = () => {
+  const names = $('#myNew').value.split(/[,،;\n]+/).map(x => x.trim()).filter(x => jnorm(x).length >= 2); if(!names.length) return toast('اكتب اسم القناة');
+  const made = names.map(n => myAddChan(n)).filter(x => x[1]).map(x => x[0]); $('#myNew').value = '';
+  if(!made.length) return toast('موجودة في قائمتك بالفعل');
+  buildList(); tabLabels(); mySync(made);
+};
+$('#myNew').addEventListener('keydown', e => { e.stopPropagation(); if(e.key==='Enter'){ e.preventDefault(); $('#myAdd').click(); } });
+$('#mySrc').onchange = () => {
+  const m = pv && pv.my; if(!m) return; const id = $('#mySrc').value;
+  m.c.srcs.forEach(x => { if(srcId(x)===id) x.pin = true; else delete x.pin; }); saveSoon(); playMy(m.c.id, id);
+};
+$('#myDel').onclick = () => {
+  const m = pv && pv.my; if(!m) return; const l = UI.my, i = l.indexOf(m.c), c = m.c; if(i < 0) return;
+  l.splice(i, 1); pvStop(); pv.cur = null; pv.my = null; mySrcList(); buildList(); tabLabels(); saveSoon(); pvMsg('حُذفت من قنواتي.');
+  toast(`حُذفت «${c.name}» من قنواتي`, '↩ تراجع', () => { UI.my.splice(i, 0, c); saveSoon(); if(pv && pv.myMode){ buildList(); tabLabels(); } });
+};
+const myMove = d => { const m = pv && pv.my; if(!m) return; const l = UI.my, i = l.indexOf(m.c), j = i+d; if(i < 0 || j < 0 || j >= l.length) return; l.splice(i, 1); l.splice(j, 0, m.c); buildList(); saveSoon(); };
+$('#myUp').onclick = () => myMove(-1); $('#myDn').onclick = () => myMove(1);
+$('#pvMyAdd').onclick = async () => {
+  if(!pv || !pv.cur || pv.myMode) return; const it = pv.cur, r = pv.r;
+  let nm = it.name; const [c, isNew] = myAddChan(nm, {k:favKey(r), id:it.id, name:it.name, ext:it.ext, cmd:it.cmd, ou:it.ou, q:'', own:true}, it.icon);
+  if(!isNew) return toast('القناة موجودة في قنواتي');
+  toast('أُضيفت إلى قنواتي — جاري البحث عنها في بقية السيرفرات'); await mySync([c]);
+  toast(`«${c.name}» متاحة في ${new Set(mySources(c).map(s => s.x.k)).size} سيرفر`, null, null, 4000);
+};
+
+// ---------------- رمز للجوال ----------------
+let qrT = [];
+async function drawQr(){
+  const t = qrT[+$('#qrKind').value]; $('#qrBox').innerHTML = '⏳';
+  try{
+    const o = await api('/api/qr', {text:t[1]}); if(!o.ok) throw new Error(o.error);
+    const n = o.rows.length, q = 3; let d = '';
+    o.rows.forEach((r,y) => { for(const m of r.matchAll(/1+/g)) d += `M${m.index+q} ${y+q}h${m[0].length}v1h-${m[0].length}z`; });
+    $('#qrBox').innerHTML = `<svg viewBox="0 0 ${n+2*q} ${n+2*q}" shape-rendering="crispEdges" style="width:100%;display:block"><path fill="#fff" d="M0 0h${n+2*q}v${n+2*q}H0z"/><path fill="#000" d="${d}"/></svg>`;
+  }catch(e){ $('#qrBox').innerHTML = `<span style="color:#b91c1c">${esc(e.message||'تعذّر إنشاء الرمز')}</span>`; }
+}
+function openQr(r){
+  const t = r.type||'xtream';
+  qrT = t==='stalker' ? [['بيانات البوابة', `Portal: ${r.portal||r.host}\nMAC: ${r.mac||r.username}`]] : t==='m3u' ? [['رابط القائمة', r.m3uurl||r.host]]
+    : [['رابط القائمة (M3U) — لأي مشغّل', m3uOf(r)], ['بيانات الدخول (Xtream) — للكتابة أو النسخ', `Server: ${hostOf(r)}\nUsername: ${r.username}\nPassword: ${r.password}`]];
+  $('#qrKind').innerHTML = qrT.map((x,i) => `<option value="${i}">${esc(x[0])}</option>`).join(''); $('#qrKind').style.display = qrT.length > 1 ? '' : 'none';
+  $('#qrm').classList.add('on'); drawQr();
+}
+$('#qrKind').onchange = drawQr; $('#qrClose').onclick = () => { closeOv('#qrm'); $('#qrBox').innerHTML = ''; };
+
+// ---------------- القفل ----------------
+let lockDone = null;
+async function waitUnlock(){                                  // قبل استعادة الجلسة: هل البيانات مقفلة؟
+  let st = {}; try{ st = await api('/api/lock', {op:'status'}); }catch(e){}
+  $('#btnLock').style.display = st.enabled ? '' : 'none';
+  if(!st.locked) return;
+  document.body.classList.add('lk'); $('#lockm').classList.add('on'); setTimeout(() => $('#lkPin').focus(), 100);
+  await new Promise(z => { lockDone = z; });
+  document.body.classList.remove('lk'); $('#lockm').classList.remove('on');
+}
+$('#lkGo').onclick = async () => {
+  const p = $('#lkPin').value; if(!p) return; $('#lkGo').disabled = true; $('#lkMsg').textContent = '⏳';
+  let r; try{ r = await api('/api/lock', {op:'open', pin:p}); }catch(e){ r = {ok:false, error:'تعذر الاتصال بالأداة'}; }
+  $('#lkGo').disabled = false; $('#lkPin').value = '';
+  if(r.ok){ $('#lkMsg').textContent = ''; if(lockDone) lockDone(); } else { $('#lkMsg').textContent = '⚠️ ' + (r.error||''); $('#lkPin').focus(); }
+};
+$('#lkPin').addEventListener('keydown', e => { e.stopPropagation(); if(e.key==='Enter') $('#lkGo').click(); });
+$('#lkForgot').onclick = async () => {
+  if(!confirm('بدون الرقم السري لا يمكن فتح القائمة المقفلة.\n\nهل تبدأ بقائمة فارغة؟ الملفات المقفلة تُنقل إلى مجلد جانبي داخل مجلد البيانات، ولا تُحذف.')) return;
+  const r = await api('/api/lock', {op:'reset', confirm:'RESET'}); if(r.ok) location.reload();
+};
+$('#btnLock').onclick = async () => { pvStop(); await saveNow(); sessRev = null; await api('/api/lock', {op:'now'}); location.reload(); };
+$('#sLockGo').onclick = async () => {
+  const on = !!CAPS.lock, p = $('#sPin').value, say = t => { $('#sLockMsg').textContent = t; };
+  if(!on && p !== $('#sPin2').value) return say('⚠️ الرقمان غير متطابقين');
+  if(!p) return say('⚠️ اكتب الرقم السري');
+  say('⏳'); if(!on) await saveNow();
+  const r = await api('/api/lock', {op:on ? 'disable' : 'enable', pin:p});
+  $('#sPin').value = $('#sPin2').value = '';
+  if(!r.ok) return say('⚠️ ' + (r.error||'تعذّر التنفيذ'));
+  CAPS.lock = r.enabled; fillSettings(); $('#btnLock').style.display = r.enabled ? '' : 'none'; say(r.enabled ? '✅ القفل مفعّل' : '✅ أُلغي القفل');
+};
+
 // ---------------- الإعدادات / السجل / التحديث ----------------
 async function loadSettings(){
   try{
@@ -6317,10 +7062,11 @@ async function loadSettings(){
 }
 function fillSettings(){
   $('#sTmo').value = SET.timeout; $('#sConc').value = SET.conc; $('#sDom').value = SET.per_domain; $('#sAuto').value = SET.auto_hours;
-  $('#sTestCh').value = SET.test_channels || ''; $('#sDeep').checked = !!SET.deep_default; $('#sCount').checked = !!SET.count_default; $('#sNoport').checked = SET.noport!==false; $('#sAdult').checked = SET.adult_scan!==false; $('#sEngine').value = SET.window_engine || 'auto'; $('#sUaAuto').checked = SET.ua_auto!==false; $('#sUpd').checked = SET.updates!==false; $('#sNotify').checked = SET.notify!==false; $('#sNotDays').value = SET.notify_days || 3;
+  $('#sTestCh').value = SET.test_channels || ''; $('#sDeep').checked = !!SET.deep_default; $('#sCount').checked = !!SET.count_default; $('#sNoport').checked = SET.noport!==false; $('#sAdult').checked = SET.adult_scan!==false; $('#sEngine').value = SET.window_engine || 'auto'; $('#sUaAuto').checked = SET.ua_auto!==false; $('#sUpd').checked = SET.updates!==false; $('#sNotify').checked = SET.notify!==false; $('#sNotDays').value = SET.notify_days || 3; $('#sGpu').checked = SET.gpu!==false;
+  $('#sPin2').style.display = CAPS.lock ? 'none' : ''; $('#sLockGo').textContent = CAPS.lock ? 'إلغاء القفل' : 'تفعيل القفل'; $('#sLockMsg').textContent = CAPS.lock ? 'القفل مفعّل' : '';
   $('#sPlayer').value = SET.ext_player || 'auto'; $('#sPlayerPath').value = SET.ext_player_path || ''; $('#sDirect').checked = !!SET.ext_direct; $('#sFfmpeg').value = SET.ffmpeg_path || '';
   const f = (n,p) => `${n}: ${p ? '✅' : '—'}`;
-  $('#sCaps').textContent = `الأدوات المكتشفة — ${f('ffmpeg',CAPS.ffmpeg)} | ${f('VLC',CAPS.vlc)} | ${f('mpv',CAPS.mpv)}${CAPS.iina!==undefined&&CAPS.platform==='darwin'?' | '+f('IINA',CAPS.iina):''}${CAPS.platform&&CAPS.platform.startsWith('win')?' | '+f('PotPlayer',CAPS.potplayer):''}`;
+  $('#sCaps').textContent = `الأدوات المكتشفة — ${f('ffmpeg',CAPS.ffmpeg)} | ${CAPS.gpu==null ? '' : 'كرت الشاشة: '+(CAPS.gpu ? '✅' : '—')+' | '}${f('VLC',CAPS.vlc)} | ${f('mpv',CAPS.mpv)}${CAPS.iina!==undefined&&CAPS.platform==='darwin'?' | '+f('IINA',CAPS.iina):''}${CAPS.platform&&CAPS.platform.startsWith('win')?' | '+f('PotPlayer',CAPS.potplayer):''}`;
   $('#sDir').textContent = 'مجلد البيانات: ' + (CAPS.data_dir||'') + ' — الإصدار ' + (CAPS.version||'');
 }
 $('#btnSet').onclick = async () => { await loadSettings(); fillSettings(); $('#st').classList.add('on'); };
@@ -6348,7 +7094,7 @@ $('#bkmTb').onclick = async e => {
 };
 $('#sSave').onclick = async () => {
   const d = {timeout:+$('#sTmo').value||15, conc:+$('#sConc').value||8, per_domain:+$('#sDom').value||2, auto_hours:+$('#sAuto').value||0,
-    test_channels:$('#sTestCh').value.trim(), deep_default:$('#sDeep').checked, count_default:$('#sCount').checked, noport:$('#sNoport').checked, adult_scan:$('#sAdult').checked, window_engine:$('#sEngine').value, ua_auto:$('#sUaAuto').checked, updates:$('#sUpd').checked, notify:$('#sNotify').checked, notify_days:Math.max(1, +$('#sNotDays').value||3), ext_player:$('#sPlayer').value,
+    test_channels:$('#sTestCh').value.trim(), deep_default:$('#sDeep').checked, count_default:$('#sCount').checked, noport:$('#sNoport').checked, adult_scan:$('#sAdult').checked, window_engine:$('#sEngine').value, ua_auto:$('#sUaAuto').checked, updates:$('#sUpd').checked, notify:$('#sNotify').checked, notify_days:Math.max(1, +$('#sNotDays').value||3), gpu:$('#sGpu').checked, ext_player:$('#sPlayer').value,
     ext_player_path:$('#sPlayerPath').value.trim(), ext_direct:$('#sDirect').checked, ffmpeg_path:$('#sFfmpeg').value.trim()};
   try{ const r = await api('/api/settings', {op:'set', data:d}); SET = Object.assign(SET, r.settings||d); CAPS = r.caps||CAPS; }catch(e){ return toast('تعذر الحفظ'); }
   $('#tmo').value = SET.timeout; $('#conc').value = SET.conc; $('#noport').checked = SET.noport!==false; render(); closeOv('#st'); toast('تم حفظ الإعدادات');
@@ -6462,13 +7208,14 @@ setInterval(() => {
 
 // ---------------- اختصارات لوحة المفاتيح ----------------
 document.addEventListener('keydown', e => {
+  if(document.body.classList.contains('lk')) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName||'');
   if(e.key==='Escape'){
     if(document.body.classList.contains('nfs')){ $('#pvFs').click(); return; }
     if($('#fmenu').classList.contains('on')) return closeFMenu();
     if($('#grpm').classList.contains('on')) return closeOv('#grpm');
     if($('#ov').classList.contains('on')) return pvClose();
-    for(const id of ['#clnm','#bkm','#grpm','#uam','#dt','#ad','#st','#lg','#chm']) if($(id).classList.contains('on')){ closeOv(id); return; }
+    for(const id of ['#qrm','#clnm','#bkm','#grpm','#uam','#dt','#ad','#st','#lg','#chm']) if($(id).classList.contains('on')){ closeOv(id); return; }
     return;
   }
   if((e.ctrlKey||e.metaKey) && e.key==='Enter' && !running){ e.preventDefault(); $('#btnGo').click(); return; }
@@ -6491,6 +7238,7 @@ $('#stats').onclick = e => { const s = e.target.closest('.stat'); if(s){ filter 
 
 (async function init(){
   await loadSettings();
+  await waitUnlock();
   await restoreSession();
   if(UI.compact){ document.body.classList.add('compact'); $('#btnCompact').textContent = '⬍ إظهار خانة الإدخال'; }
   render(); fitTable();
@@ -6664,6 +7412,15 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def _transcode(self, srv, q):
+        """يحاول بكرت الشاشة إن كان مدعوماً، ثم بالمعالج إن فشل قبل أول بايت."""
+        enc = gpu_encoder() if (q.get('mode') or 'full') != 'audio' and get_settings().get('gpu', True) else ''
+        if enc and self._transcode1(srv, q, enc) is False:
+            log_event('ffmpeg', f'تعذّر {enc} لهذا البث — استخدام المعالج')
+            enc = ''
+        if not enc:
+            self._transcode1(srv, q, '')
+
+    def _transcode1(self, srv, q, enc):
         """تحويل لحظي عبر ffmpeg للترميزات التي لا يدعمها المتصفح (HEVC / AC3 ...)."""
         ff = find_ffmpeg()
         if not ff:
@@ -6686,8 +7443,8 @@ class Handler(BaseHTTPRequestHandler):
         if mode == 'audio':
             args += ['-c:v', 'copy']
         else:
-            args += ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
-                     '-vf', "scale=-2:'min(720,ih)'"]
+            args += _GPU_ARGS.get(enc) or ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p']
+            args += ['-vf', "scale=-2:'min(720,ih)'" + (',format=yuv420p' if enc else '')]
         args += ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']
         if fmt == 'mp4':
             args += ['-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1']
@@ -6696,14 +7453,22 @@ class Handler(BaseHTTPRequestHandler):
             args += ['-f', 'mpegts', '-muxdelay', '0', 'pipe:1']
             ctype = 'video/mp2t'
         proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-        log_event('ffmpeg', f'بدء التحويل ({mode}/{fmt})')
+        log_event('ffmpeg', f'بدء التحويل ({mode}/{fmt}{"/" + enc if enc else ""})')
         try:
+            rd = getattr(proc.stdout, 'read1', None) or proc.stdout.read
+            first = b''
+            if enc:
+                first = rd(65536)
+                if not first:
+                    return False
             self.send_response(200)
             self.send_header('Content-Type', ctype)
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
+            if first:
+                self.wfile.write(first)
             while True:
-                chunk = (getattr(proc.stdout, 'read1', None) or proc.stdout.read)(65536)
+                chunk = rd(65536)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
@@ -6752,6 +7517,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, '{"ok":true,"shown":false}', 'application/json; charset=utf-8')
         if path == '/api/ping':
             return self._send(200, '{"ok":true}', 'application/json; charset=utf-8')
+        if path == '/api/lock':
+            op, pin = str(data.get('op') or ''), str(data.get('pin') or '')
+            if op == 'enable':
+                r = {'ok': False, 'error': 'مقفل'} if is_locked() else lock_enable(pin)
+            elif op == 'open':
+                r = lock_open(pin)
+            elif op == 'disable':
+                r = lock_disable(pin)
+            elif op == 'now' and os.path.exists(_LOCK_PATH):
+                lock_now()
+                r = {'ok': True}
+            elif op == 'reset' and data.get('confirm') == 'RESET':
+                r = lock_reset()
+            else:
+                r = {'ok': True}
+            r.update(enabled=os.path.exists(_LOCK_PATH), locked=is_locked())
+            return self._send(200, json.dumps(r, ensure_ascii=False), 'application/json; charset=utf-8')
+        if is_locked() and path not in ('/api/log', '/api/settings', '/api/update_check', '/api/update_apply', '/api/update_status'):
+            return self._send(423, '{"locked":true}', 'application/json; charset=utf-8')
         try:
             try:
                 op_ = _opener_for(str(data.get('proxy') or ''))
@@ -6848,8 +7632,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/session':
             with _SESS_LOCK:
                 try:
-                    with open(_SESSION_PATH, encoding='utf-8') as f:
-                        cur = json.load(f)
+                    cur = _read_secret(_SESSION_PATH)
                 except Exception:
                     cur = None
                 cur_rev = int((cur or {}).get('rev') or 0)
@@ -6859,8 +7642,7 @@ class Handler(BaseHTTPRequestHandler):
                 if op == 'restore':
                     name = os.path.basename(str(data.get('name') or ''))
                     try:
-                        with open(os.path.join(_SESS_BAK_DIR, name), encoding='utf-8') as f:
-                            return {'data': json.load(f)}
+                        return {'data': _read_secret(os.path.join(_SESS_BAK_DIR, name))}
                     except Exception:
                         return {'data': None}
                 if op == 'save':
@@ -6873,7 +7655,7 @@ class Handler(BaseHTTPRequestHandler):
                     d['rev'] = cur_rev + 1
                     d['cid'] = cid
                     d['saved_at'] = int(time.time())
-                    return {'ok': _write_json(_SESSION_PATH, d), 'rev': d['rev']}
+                    return {'ok': _write_secret(_SESSION_PATH, d), 'rev': d['rev']}
                 return {'data': cur, 'rev': cur_rev}
         if path == '/api/codec':
             src = sget('src')
@@ -6938,6 +7720,20 @@ class Handler(BaseHTTPRequestHandler):
             hk = data.get('portal') if typ == 'stalker' else (data.get('url') if typ == 'm3u' else data.get('host'))
             with _dom_sem(hk):
                 return adult_scan(data, max(5, min(120, int(data.get('timeout') or 20))))
+        if path == '/api/qr':
+            try:
+                return {'ok': True, 'rows': [''.join(map(str, r)) for r in qr_matrix(sget('text')[:1200])]}
+            except ValueError as e:
+                return {'ok': False, 'error': str(e)}
+        if path == '/api/mychan':
+            typ = data.get('type') or 'xtream'
+            hk = data.get('portal') if typ == 'stalker' else (data.get('url') if typ == 'm3u' else data.get('host'))
+            names = [str(x)[:200] for x in (data.get('names') or [])][:500]
+            with _dom_sem(hk):
+                try:
+                    return {'found': find_channels(data, names, max(5, min(90, int(data.get('timeout') or 25))), bool(data.get('force')))}
+                except Exception as e:
+                    return {'error': (str(e) if isinstance(e, RuntimeError) else _net_reason(e))[:150]}
         if path == '/api/chsearch':
             typ = data.get('type') or 'xtream'
             hk = data.get('portal') if typ == 'stalker' else (data.get('url') if typ == 'm3u' else data.get('host'))
@@ -7001,6 +7797,11 @@ def main():
             print('selftest FAILED:', e)
             sys.exit(1)
         print('selftest notify:', notify('Mo IPTV Checker', 'selftest'))      # للعلم فقط
+        inf = {'kdf': 'scrypt' if hasattr(hashlib, 'scrypt') else 'pbkdf2', 'salt': 'c2FsdHNhbHRzYWx0c2FsdA=='}
+        k = _derive('1234', inf)
+        if unseal(seal({'a': 'ب'}, k), k) != {'a': 'ب'}:
+            sys.exit('selftest FAILED: lock')
+        print('selftest lock:', inf['kdf'], '| ffmpeg:', bool(find_ffmpeg()), '| gpu:', gpu_encoder() or '-')
         print('selftest OK', VERSION)
         return
     args = [a for a in sys.argv[1:] if not a.startswith('-')]
@@ -7106,15 +7907,15 @@ _SESS_BAK_KEEP = 10
 
 def _sess_backups():
     try:
-        names = sorted((n for n in os.listdir(_SESS_BAK_DIR) if n.startswith('session-') and n.endswith('.json')), reverse=True)
+        ext = '.json.lock' if os.path.exists(_LOCK_PATH) else '.json'
+        names = sorted((n[:-5] if n.endswith('.lock') else n for n in os.listdir(_SESS_BAK_DIR) if n.startswith('session-') and n.endswith(ext)), reverse=True)
     except Exception:
         return []
     out = []
     for n in names:
         try:
-            with open(os.path.join(_SESS_BAK_DIR, n), encoding='utf-8') as f:
-                d = json.load(f)
-            out.append({'name': n, 'time': int(d.get('saved_at') or os.path.getmtime(os.path.join(_SESS_BAK_DIR, n))),
+            d = _read_secret(os.path.join(_SESS_BAK_DIR, n))
+            out.append({'name': n, 'time': int(d.get('saved_at') or 0),
                         'rows': len(d.get('rows') or [])})
         except Exception:
             pass
@@ -7135,10 +7936,10 @@ def _sess_backup(old, new):
         if items and items[0]['rows'] == len(old.get('rows') or []) and items[0]['time'] == int(old.get('saved_at') or 0):
             return                                          # نفس النسخة محفوظة مسبقاً
         name = 'session-' + time.strftime('%Y%m%d-%H%M%S', time.localtime(old.get('saved_at') or time.time())) + '.json'
-        _write_json(os.path.join(_SESS_BAK_DIR, name), old)
+        _write_secret(os.path.join(_SESS_BAK_DIR, name), old)
         for it in _sess_backups()[_SESS_BAK_KEEP:]:
             try:
-                os.remove(os.path.join(_SESS_BAK_DIR, it['name']))
+                os.remove(os.path.join(_SESS_BAK_DIR, it['name']) + ('.lock' if os.path.exists(_LOCK_PATH) else ''))
             except Exception:
                 pass
     except Exception:
