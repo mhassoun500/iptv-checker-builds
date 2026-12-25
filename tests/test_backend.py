@@ -522,6 +522,20 @@ class TestChannels(unittest.TestCase):
         self.assertEqual(r['x9'], [])
 
 
+class TestChanKeysApi(unittest.TestCase):
+    def test_bulk_keys_merge_qualities(self):
+        srv = ic.ThreadingHTTPServer(('127.0.0.1', 0), ic.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        rq = urllib.request.Request(f'http://127.0.0.1:{srv.server_address[1]}/api/chankeys',
+                                    json.dumps({'names': ['AR| MBC 1 FHD', 'MBC 1 HD', None, 'قناة ٢']}).encode(),
+                                    {'Content-Type': 'application/json', 'X-IPTV-Checker': '1'})
+        with urllib.request.urlopen(rq) as r:
+            k = json.loads(r.read())['keys']
+        self.assertEqual(k[:2], [['mbc1', 'fhd'], ['mbc1', 'hd']])
+        self.assertEqual(len(k), 4)
+
+
 class TestQr(unittest.TestCase):
     def test_known_and_sizes(self):
         import hashlib
