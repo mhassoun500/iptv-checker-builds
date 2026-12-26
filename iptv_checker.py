@@ -20,6 +20,7 @@ import queue
 import random
 import select
 import secrets
+import difflib
 import hashlib
 import hmac
 import http.client
@@ -37,7 +38,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.2"
+VERSION = "8.3"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -460,7 +461,7 @@ def save_cfg(d):
 DEFAULT_SETTINGS = {'per_domain': 2, 'ffmpeg_path': '', 'ext_player': 'auto', 'ext_player_path': '',
                     'ext_direct': False, 'updates': True, 'auto_hours': 0, 'deep_default': False,
                     'count_default': False, 'timeout': 15, 'conc': 8, 'adult_scan': True, 'ua_auto': True, 'window_engine': 'auto', 'noport': True,
-                    'test_channels': '', 'notify': True, 'notify_days': 3, 'gpu': True}
+                    'test_channels': '', 'notify': True, 'notify_days': 3, 'gpu': True, 'auto_switch': True}
 
 
 def get_settings():
@@ -2640,43 +2641,177 @@ def channel_search(d, terms, verify=False, timeout=25, force=False, kinds=('live
 
 # ---------------- قنواتي: نفس القناة في كل السيرفرات ----------------
 _CC = ('ar|ara|arab|arabic|uk|us|usa|ca|fr|eg|egy|ksa|sa|sau|ae|uae|qa|qat|kw|kwt|bh|om|iq|jo|lb|sy|ps|ly|tn|dz|ma|mar|sd|ye|tr|de|es|it|nl|be|pt|br|'
-       'ch|at|gr|pl|ro|ru|in|pk|af|ir|alb|al|exyu|se|dk|no|fi|lat|la|mx|vip|ott|sport|sports')
+       'ch|at|gr|pl|ro|ru|in|pk|af|ir|alb|al|exyu|se|dk|no|fi|lat|la|mx|en|au|nz|id|th|vip|ott|sport|sports')
 _CC_RE = re.compile(r'^\s*(?:[\[(|┃│]+\s*(?:%s)\s*[\])|┃│:\-]*|(?:%s)\s*(?:[|┃│:\]]|-(?=\s)|\s-\s))\s*' % (_CC, _CC), re.I)
 _Q_TOK = re.compile(r'(?<![0-9a-z])(4k|8k|uhd|fhd|full\s*hd|hd|sd|lq|hq|hevc|h\.?26[45]|x26[45]|raw|50\s*fps|60\s*fps|fps|2160p?|1080[pi]?|720p?|576p?|480p?|'
                     r'vip|backup|bkp|multi|multi\s*audio|dolby|low|local)(?![0-9a-z])', re.I)
 
 
-def chan_key(name):
-    """(مفتاح القناة، الجودة): «|AR| beIN Sports 1 FHD» و«AR: BEIN SPORT 1 HD» قناة واحدة."""
+# أسماء مشهورة تُكتب بطرق كثيرة (بعد حذف المسافات والرموز). تُطابق في أول الاسم فقط، والأطول أولاً
+_ALIAS = {k: v for v, ks in {
+    'beinsport': 'بيانسبورتس بيانسبورت بيايناسبورت بينسبورتس بينسبورت بيناسبورت',
+    'mbc': 'امبيسي اممبيسي',
+    'aljazeera': 'الجزيره قناهالجزيره aljazeera aljazera aljazira aljazirah eljazeera jazeera',
+    'alarabiya': 'العربيه قناهالعربيه alarabiya alarabiyah alarabia elarabiya',
+    'alhadath': 'العربيهالحدث الحدث alarabiyaalhadath alhadath alhadas',
+    'skynewsarabia': 'سكاينيوزعربيه سكاينيوز skynewsarabia skynewsarabic',
+    'alkass': 'الكاس الكاسس alkass alkas alcass',
+    'ssc': 'اساسسي',
+    'ontimesport': 'اونتايمسبورتس اونتايمسبورت تايمسبورت',
+    'nilesport': 'نايلسبورت النيلللرياضه',
+    'abudhabi': 'ابوظبي ابوضبي abudhabi abudabi abudhaby',
+    'abudhabisport': 'adsport',
+    'dubai': 'دبي', 'sharjah': 'الشارقه الشارقة alsharjah',
+    'saudisport': 'ksasport السعوديهالرياضيه الرياضيهالسعوديه',
+    'saudi': 'السعوديه', 'quran': 'القرانالكريم القران قرانكريم alqurankareem alquran qurankareem quraan',
+    'sunnah': 'السنهالنبويه السنه alsunnah alsunna sunnah sunna',
+    'rotana': 'روتانا', 'spacetoon': 'سبيستون سبيسطون spacetoons',
+    'toyoraljanah': 'طيورالجنه toyoraljanah toyoraljannah toyoraljana toyouraljannah toyouraljanah',
+    'karameesh': 'كراميش karamesh', 'majid': 'ماجد',
+    'natgeo': 'ناشونالجيوغرافيك ناشيونالجيوغرافيك ناتجيو nationalgeographic',
+    'alnahar': 'النهار elnahar', 'alhayat': 'الحياه elhayat elhayah alhayah',
+    'sadaelbalad': 'صديالبلد sadaalbalad', 'almehwar': 'المحور elmehwar almehwer elmehwer',
+    'cbc': 'سيبيسي', 'dmc': 'ديامسي', 'alahly': 'الاهلي alahli elahly', 'zamalek': 'الزمالك',
+    'asharq': 'الشرق alsharq', 'almayadeen': 'الميادين', 'aljadeed': 'الجديد', 'almajd': 'المجد',
+    'iqraa': 'اقرا iqra', 'alresalah': 'الرساله alresala', 'thmanyah': 'ثمانيه thamaniya thamanya', 'aliraqiya': 'العراقيه aliraqia',
+}.items() for k in ks.split()}
+_ALIAS_RE = re.compile('^(?:%s)' % '|'.join(sorted(map(re.escape, _ALIAS), key=len, reverse=True)))
+_ARW = {'الرياضيه': 'sport', 'سبورتس': 'sport', 'سبورت': 'sport', 'ماكس': 'max', 'بريميوم': 'premium', 'دراما': 'drama', 'اكشن': 'action',
+        'بوليوود': 'bollywood', 'سينما': 'cinema', 'كلاسيك': 'classic', 'كوميدي': 'comedy', 'كليب': 'clip', 'خليجيه': 'khalijia', 'الخليجيه': 'khalijia',
+        'العراق': 'iraq', 'مصر': 'masr', 'فور': '4', 'اخبار': 'news', 'نيوز': 'news', 'مباشر': 'mubasher', 'الوثائقيه': 'documentary', 'الوثائقي': 'documentary'}
+_ARW_RE = re.compile('|'.join(sorted(_ARW, key=len, reverse=True)))
+_NUMW = {'one': '1', 'two': '2', 'three': '3', 'four': '4', 'five': '5', 'six': '6', 'seven': '7', 'eight': '8', 'nine': '9', 'ten': '10'}
+_LEAD_CC = re.compile(r'^\W*(?:ar|ara|uk|usa|eg|egy|fr|tr|kw|qa)\s+(?=\S*[a-zء-ي])', re.I)     # دولة بلا فاصل: «AR beIN Sports 1»
+_AR_BRAND = re.compile(r'^(?:bein|aljazeera|alkass|ssc|mbc|osn|rotana|spacetoon|abudhabi|dubai|alarabiya|natgeo)')
+_AR_TAG = re.compile(r'(?<![a-zء-ي0-9])(?:ar|ara|arab|arabic|عربي|بالعربي)(?![a-zء-ي0-9])')
+
+
+# قنوات لها نسخ بلغات مختلفة: «FR| beIN Sports 1» ليست beIN 1 العربية. النسخة الأصلية بلا لاحقة
+_REGION = {'fr': 'fr', 'france': 'fr', 'french': 'fr', 'francais': 'fr', 'tr': 'tr', 'turkey': 'tr', 'turkish': 'tr', 'turkiye': 'tr', 'turk': 'tr',
+           'us': 'us', 'usa': 'us', 'es': 'es', 'spain': 'es', 'spanish': 'es', 'au': 'au', 'australia': 'au', 'id': 'id', 'indonesia': 'id',
+           'th': 'th', 'thailand': 'th', 'de': 'de', 'germany': 'de', 'german': 'de', 'it': 'it', 'italy': 'it', 'italian': 'it',
+           'uk': 'uk', 'nz': 'nz', 'ca': 'ca', 'canada': 'ca', 'en': 'en', 'english': 'en', 'فرنسا': 'fr', 'تركيا': 'tr'}
+_MULTI = (('beinsport', ''), ('skysport', 'uk'))            # (العلامة، المنطقة الأصلية)
+
+
+def _region(text):
+    for w in re.findall(r'[a-zء-ي]+', str(text or '').lower()):
+        if w in ('ar', 'ara', 'arab', 'arabic', 'عربي', 'العربيه', 'qa', 'ksa'):
+            return ''
+        if w in _REGION:
+            return _REGION[w]
+    return ''
+
+
+def _chan_core(t):
+    """من اسم بلا دولة ولا جودة إلى مفتاح موحّد."""
+    t = re.sub(r'[a-z]+', lambda m: _NUMW.get(m.group(), m.group()), t)
+    k = _norm(re.sub(r'(?<!\d)0+(?=[1-9])', '', t))                       # 01 -> 1
+    k = re.sub(r'^قناه(?=..)', '', k)
+    k = re.sub(r'(?<=[a-z])sports(?=\d|$|[a-z])', 'sport', k)
+    k = _ALIAS_RE.sub(lambda m: _ALIAS[m.group()], k, count=1)
+    if re.search('[ء-ي]', k):
+        k = _ARW_RE.sub(lambda m: _ARW[m.group()], k)
+    k = re.sub(r'^bein(?=\d|max|xtra|extra|news|premium|afc|nba|global|english|french)', 'beinsport', k)   # BEIN 1 = beIN Sports 1
+    return re.sub(r'(?<=....)(?:tv|channel)$', '', k)
+
+
+def chan_key(name, cat=''):
+    """(مفتاح القناة، الجودة): «|AR| beIN Sports 1 FHD» و«BEIN 01» و«بي ان سبورت ١» قناة واحدة."""
     t = unicodedata.normalize('NFKC', str(name or '')).lower()
     t = t.translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789'))
     toks = {re.sub(r'\s+', '', m.group(1)) for m in _Q_TOK.finditer(t)}
     q = ('hevc' if toks & {'hevc', 'h265', 'h.265', 'x265'} else 'raw' if 'raw' in toks else '4k' if toks & {'4k', '8k', 'uhd', '2160', '2160p'} else
          'fhd' if toks & {'fhd', 'fullhd', '1080', '1080p', '1080i'} else 'hd' if toks & {'hd', '720', '720p'} else
          'sd' if toks & {'sd', 'lq', 'low', '576', '576p', '480', '480p'} else '')
+    full = t
     for _ in range(2):
         m = _CC_RE.match(t)
         if not m or not _norm(t[m.end():]):
             break
         t = t[m.end():]
-    k = _norm(_Q_TOK.sub(' ', t)) or _norm(t)
-    return re.sub(r'(?<=[a-z])sports(?=\d|$|[a-z])', 'sport', k), q
+    u = _Q_TOK.sub(' ', t)
+    if not _norm(u):
+        u = t
+    m = _LEAD_CC.match(u)
+    if m and len(_norm(u[m.end():])) >= 4:
+        u = u[m.end():]
+    k = _chan_core(u)
+    if _AR_BRAND.match(k):                                 # «beIN Sports 1 Arabic» = الأصل، أما «BBC Arabic» فقناة أخرى
+        v = _AR_TAG.sub(' ', u)
+        if v != u and len(_norm(v)) >= 3:
+            k = _chan_core(v)
+    for brand, home in _MULTI:
+        if k.startswith(brand):
+            for w in ('english', 'french', 'turkish', 'spanish', 'france', 'turkey', 'usa', 'en', 'fr', 'tr', 'us', 'es'):   # المنطقة مكتوبة في آخر الاسم
+                if re.search(r'\d' + w + '$', k):
+                    k = k[:-len(w)]
+                    break
+            has = re.search(r'(?<![a-z])(?:%s|ar|ara|arab|arabic|qa|ksa)(?![a-z])' % '|'.join(x for x in _REGION if x.isascii()), full)
+            g = _region(full) if has else _region(cat if re.search('[a-zء-ي]', str(cat or '').lower()) else '')
+            k += '' if g == home else g and '~' + g
+            break
+    return k or _norm(t), q
 
 
-def find_channels(d, names, timeout=25, force=False):
-    """يبحث عن قنوات محددة في سيرفر واحد (تطابق اسم كامل بعد حذف الدولة والجودة، لا بحث جزئي)."""
+_CH_FIELDS = ('name', 'id', 'ext', 'cmd', 'ou', 'icon', 'cat')
+
+
+def _ch_out(it, **kw):
+    return dict({k: v for k, v in it.items() if k in _CH_FIELDS and v not in (None, '')}, **kw)
+
+
+def find_channels(d, names, timeout=25, force=False, alts=None, keys=None):
+    """يبحث عن قنوات محددة في سيرفر واحد (تطابق اسم كامل بعد توحيد الكتابة، لا بحث جزئي).
+    alts: مفاتيح أسماء أخرى ربطها المستخدم بالقناة بنفسه، keys: مفتاح القناة المحفوظ."""
     items, by = _channel_list(d, timeout, force), {}
     for it in items:
-        k, q = chan_key(it.get('name'))
+        k, q = chan_key(it.get('name'), it.get('cat'))
         if k:
             by.setdefault(k, []).append((q, it))
     rank = {'fhd': 0, 'hd': 1, '': 2, '4k': 3, 'sd': 4, 'raw': 5, 'hevc': 6}
-    out = {}
+    out, alts, own = {}, alts if isinstance(alts, dict) else {}, keys if isinstance(keys, dict) else {}
     for n in names:
-        got = sorted(by.get(chan_key(n)[0]) or [], key=lambda x: rank.get(x[0], 9))[:5]
-        out[n] = [dict({k: v for k, v in it.items() if k in ('name', 'id', 'ext', 'cmd', 'ou', 'icon', 'cat') and v not in (None, '')}, q=q)
-                  for q, it in got]
+        ks = list(dict.fromkeys([str(own.get(n) or '') or chan_key(n)[0]] + [str(a)[:200] for a in (alts.get(n) or [])[:40]]))
+        got = sorted(((q, it, k) for k in ks for q, it in by.get(k) or []), key=lambda x: rank.get(x[0], 9))[:6]
+        out[n] = [_ch_out(it, q=q, key=k) for q, it, k in got]
     return out
+
+
+def near_channels(d, have, text='', timeout=25, limit=12):
+    """أسماء قريبة من القناة في سيرفر واحد، ليختار المستخدم منها ما هو القناة نفسها."""
+    items = _channel_list(d, timeout, False)
+    have = {str(k) for k in have}
+    words = [w for w in (_norm(x) for x in str(text or '').split()) if w]
+    bases = [chan_key(text)[0]] if words else sorted(have)
+    tri = {b[i:i + 2] for b in bases for i in range(len(b) - 1)}
+    digs = {tuple(re.findall(r'\d+', b)) for b in bases}
+    rows, seen = [], set()
+    for it in items:
+        k, q = chan_key(it.get('name'), it.get('cat'))
+        if not k or k in have:
+            continue
+        hit = bool(words) and all(w in _norm(it.get('name')) for w in words)
+        if not hit:
+            if tuple(re.findall(r'\d+', k)) not in digs:          # beIN 1 ليست beIN 2
+                continue
+            if sum(x in k for x in tri) * 2 < len(tri):
+                continue
+        rows.append((k, q, it, hit))
+    out = []
+    for k, q, it, hit in rows[:4000]:
+        sc = 1.0 if hit else max(difflib.SequenceMatcher(None, b, k).ratio() for b in bases)
+        if sc >= 0.55:
+            out.append((sc, k, q, it))
+    out.sort(key=lambda x: -x[0])
+    keys = []
+    for sc, k, q, it in out:
+        if k not in seen and len(seen) >= limit:
+            continue
+        seen.add(k)
+        if sum(x['key'] == k for x in keys) < 4:
+            keys.append(_ch_out(it, q=q, key=k, score=round(sc, 2)))
+    return keys
 
 
 # ---------------- رمز QR (لنقل بيانات السيرفر إلى الجوال) ----------------
@@ -4088,12 +4223,16 @@ body.nfs #pvVideo{width:100vw;height:100vh;max-height:100vh;border-radius:0}
 .mlst button{text-align:start;width:100%}
 .lk header .hact,.lk main{visibility:hidden}
 #btnMy{background:var(--acc)}
+#mySrcRow{flex-wrap:wrap}
+#mySrcRow select{flex:1 0 100% !important}
+#mySrcRow button{flex:1;padding-inline:6px}
 #pkBar{display:flex;flex-direction:column;gap:6px;background:#12202e;border:1px solid var(--acc);border-radius:8px;padding:6px}
 #pkBtn.on{background:var(--acc);color:#fff}
 .ch .pk{flex:0 0 auto;font-size:16px;line-height:1}
 .ch.pkd{background:#17324b}
 .ch.nopk{opacity:.45}
 .ch .gt{color:var(--mute);max-width:42%;overflow:hidden;text-overflow:ellipsis}
+#lnSrc .mgr>span:first-child,#lnRes .mgr .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mgr{display:flex;align-items:center;gap:6px;padding:5px 2px;border-bottom:1px solid var(--line)}
 .mgr .opt{flex:1;min-width:0;margin:0}
 .mgr input[type=text]{flex:1;min-width:0}
@@ -4330,7 +4469,7 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
         <div id="myBar" style="display:none">
           <div class="row2"><input type="text" id="myNew" placeholder="أضف قنوات: beIN Sports 1، MBC 1"><button id="myAdd" title="بحث في كل السيرفرات الشغالة">➕</button></div>
           <button class="sec" id="myPick" title="افتح قائمة سيرفر وحدد منها عدة قنوات دفعة واحدة">📂 اختيار عدة قنوات من قائمة سيرفر</button>
-          <div class="row2" id="mySrcRow" style="display:none"><select id="mySrc" title="السيرفر المستخدم لهذه القناة — يمكنك التبديل يدوياً" style="flex:1;min-width:0"></select><button class="sec" id="myTag" title="مجموعات هذه القناة">🏷️</button><button class="sec" id="myUp" title="للأعلى">▲</button><button class="sec" id="myDn" title="للأسفل">▼</button><button class="danger" id="myDel" title="حذف من قنواتي">✕</button></div>
+          <div class="row2" id="mySrcRow" style="display:none"><select id="mySrc" title="السيرفر المستخدم لهذه القناة — يمكنك التبديل يدوياً" style="flex:1;min-width:0"></select><button class="sec" id="myLnk" title="مصادر هذه القناة: ربط اسم مختلف، أو فصل مصدر خاطئ">🔗</button><button class="sec" id="myTag" title="مجموعات هذه القناة">🏷️</button><button class="sec" id="myUp" title="للأعلى">▲</button><button class="sec" id="myDn" title="للأسفل">▼</button><button class="danger" id="myDel" title="حذف من قنواتي">✕</button></div>
           <div class="small" id="myMsg"></div>
         </div>
         <button class="sec" id="pvBack" style="display:none">↪ رجوع لقائمة المسلسلات</button>
@@ -4348,6 +4487,21 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
 </div>
 
 <div class="menu" id="fmenu"></div>
+
+<div class="ov" id="lnk" style="z-index:350"><div class="modal sm" style="max-width:640px">
+  <div class="mhead"><b id="lnT"></b><span style="flex:1"></span><button class="danger" id="lnClose">إغلاق ✕</button></div>
+  <div class="mpad">
+    <b>المصادر الحالية</b> <span class="small">— افصل ما ليس القناة نفسها، ولن يعود بعد التحديث</span>
+    <div id="lnSrc" style="max-height:24vh;overflow:auto;margin:6px 0"></div>
+    <div id="lnAlt" class="row" style="margin:4px 0"></div>
+    <hr style="border-color:var(--line)">
+    <b>أسماء أخرى للقناة نفسها</b> <span class="small">— حدد ما يطابق قناتك</span>
+    <div class="row2" style="margin-top:6px"><input type="text" id="lnQ" placeholder="اكتب جزءاً من الاسم كما يظهر في السيرفر"><button class="sec" id="lnGo">🔎 بحث</button></div>
+    <div class="small" id="lnMsg" style="min-height:18px;margin-top:4px"></div>
+    <div id="lnRes" style="max-height:30vh;overflow:auto"></div>
+    <div class="row"><button id="lnSave" disabled>🔗 ربط المحدد</button></div>
+  </div>
+</div></div>
 
 <div class="ov" id="mgm" style="z-index:350"><div class="modal sm" style="max-width:460px">
   <div class="mhead"><b id="mgT"></b><span style="flex:1"></span><button class="danger" id="mgClose">إغلاق ✕</button></div>
@@ -4509,6 +4663,8 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
     </select></div>
     <label class="opt"><input type="checkbox" id="sDirect"> أرسل الرابط المباشر للسيرفر للمشغّل الخارجي (بدل الوسيط المحلي) عند عدم استخدام VPN</label>
     <div class="fld"><label>مسار ffmpeg (اختياري — يُكتشف تلقائياً)</label><input type="text" id="sFfmpeg" class="ltr" placeholder="/opt/homebrew/bin/ffmpeg"></div>
+    <label class="opt"><input type="checkbox" id="sSwitch"> 🔀 الانتقال التلقائي لسيرفر آخر إذا علّقت القناة (عند التشغيل من قائمة أي سيرفر)</label>
+    <div class="hint">يبدأ بعد 10 ثوانٍ من المشاهدة، حتى لا يخفي عنك عطل السيرفر وأنت تجرّبه. «قنواتي» تنتقل دائماً ولا تتأثر بهذا الخيار.</div>
     <label class="opt"><input type="checkbox" id="sGpu"> تسريع التحويل بكرت الشاشة إن كان مدعوماً (يخفف الحمل عن المعالج)</label>
     <div class="hint" id="sCaps"></div>
     <hr style="border-color:var(--line)">
@@ -4605,7 +4761,7 @@ async function api(path, body){
   return r.json();
 }
 // قناة تعمل الآن من هذا السيرفر؟ الفحص العميق يفتح اتصالاً ثانياً وقد يقطع المشاهدة
-const watching = r => !!(pv && pv.cur && (pv.started || pv.recovering) && !pv.parked && (!r || pv.r===r || (hostOf(pv.r)===hostOf(r) && pv.r.username===r.username)));
+const watching = r => { if(!(pv && pv.cur && (pv.started || pv.recovering) && !pv.parked)) return false; const c = px(pv.cur).r; return !r || c===r || (hostOf(c)===hostOf(r) && c.username===r.username); };
 const proxyOf = r => (r && r.viaProxy && r.proxyUsed) ? r.proxyUsed : '';
 const tnum = n => (n==null||n==='') ? '—' : Number(n).toLocaleString('en-US');
 
@@ -5583,21 +5739,23 @@ async function regSrv(r){
     username:r.username||'', password:r.password||'', mac:r.mac||(t==='stalker'?r.username:''), proxy:proxyOf(r), ua:r.ua||''});
   return o.s;
 }
+// it.px: القناة تُعرض الآن من سيرفر بديل (انتقال تلقائي)، أما القائمة فتبقى للسيرفر الأصلي
+const px = it => it && it.px || pv;
 function surl(it, ext){
-  const b = `t=${window.__TOKEN__}&s=${pv.sid}`;
-  if(pv.type==='m3u') return `/relay?${b}&u=${encodeURIComponent(it.ou)}`;
-  if(pv.type==='stalker') return `/stream?${b}&cmd=${encodeURIComponent(it.cmd)}`;
+  const p = px(it), b = `t=${window.__TOKEN__}&s=${p.sid}`;
+  if(p.type==='m3u') return `/relay?${b}&u=${encodeURIComponent(it.ou)}`;
+  if(p.type==='stalker') return `/stream?${b}&cmd=${encodeURIComponent(it.cmd)}`;
   return `/stream?${b}&kind=${kindOf(it)}&id=${encodeURIComponent(it.id)}&ext=${ext||it.ext||'ts'}`;
 }
 function directUrl(it){
-  const r = pv.r;
-  if(pv.type==='m3u') return it.ou;
-  if(pv.type==='stalker') return '';
+  const p = px(it), r = p.r;
+  if(p.type==='m3u') return it.ou;
+  if(p.type==='stalker') return '';
   return `${hostOf(r)}/${KPATH[kindOf(it)]}/${encodeURIComponent(r.username)}/${encodeURIComponent(r.password)}/${it.id}.${it.ext||'ts'}`;
 }
 function attemptsOf(it){
   const k = kindOf(it);
-  if(pv.type!=='xtream') return [{ext:''}];
+  if(px(it).type!=='xtream') return [{ext:''}];
   if(k==='live'){ const a=[{ext:it.ext||'ts'}]; if((it.ext||'ts')!=='m3u8') a.push({ext:'m3u8'}); return a; }
   return [{ext:it.ext||'mp4'}];
 }
@@ -5793,8 +5951,8 @@ function buildList(){
   $('#pvEmpty').textContent = out.length ? '' : (pv.tab==='fav' ? 'لا توجد مفضلة بعد — اضغط ☆ أثناء التشغيل.' : pv.tab==='recent' ? 'لا يوجد سجل مشاهدة بعد.' : pv.myMode && !q ? myEmpty() : 'لا يوجد شيء مطابق.');
   drawVirtual();
 }
-const isFav = it => !it.my && (UI.favs[sk()]||[]).some(x => itemKey(x)===itemKey(it) && kindOf(x)===kindOf(it));
-const sameItem = (a, b) => (a.my || b.my) ? a.my===b.my : itemKey(a)===itemKey(b) && kindOf(a)===kindOf(b);
+const isFav = it => { it = it.base || it; return !it.my && (UI.favs[sk()]||[]).some(x => itemKey(x)===itemKey(it) && kindOf(x)===kindOf(it)); };
+const sameItem = (a, b) => { a = a.base || a; b = b.base || b; return (a.my || b.my) ? a.my===b.my : itemKey(a)===itemKey(b) && kindOf(a)===kindOf(b); };
 let vdQ = false, PK = null;                                    // PK: وضع تحديد عدة قنوات
 function drawVirtual(){
   if(!pv) return;
@@ -5851,7 +6009,7 @@ function updateFavBtn(){
   $('#pvFav').textContent = (pv && pv.cur && isFav(pv.cur)) ? '★' : '☆'; }
 function toggleFav(){
   if(!(pv && pv.cur)) return toast('اختر عنصراً أولاً');
-  const k = sk(); const l = (UI.favs[k] = UI.favs[k] || []); const it = pv.cur;
+  const k = sk(); const l = (UI.favs[k] = UI.favs[k] || []); const it = pv.cur.base || pv.cur;
   const i = l.findIndex(y => itemKey(y)===itemKey(it) && kindOf(y)===kindOf(it));
   if(i>=0) l.splice(i,1); else l.unshift(Object.assign({}, it, {kind:kindOf(it)}));
   updateFavBtn(); tabLabels(); if(pv.tab==='fav') buildList(); else drawVirtual(); saveSoon();
@@ -5860,14 +6018,16 @@ async function playItem(it, opts){
   if(!pv) return;
   opts = opts || {};
   pvStop();
-  pv.cur = it; pv.tries = 0; pv.att = 0; pv.started = false; pv.played = 0; pv.badAt = 0; pv.hadStall = false; pv.again = false; pv.decErr = 0; pv.resumeAt = 0; pv.base = 0; pv.recovering = false; pv.txTried = false; pv.forceTx = !!opts.tx; pv.noDirect = false; pv.curIdx = pv.list.findIndex(e => e.it===it);
-  if(!it.my){ pv.my = null; addRecent(it); } drawVirtual(); updateFavBtn(); loadExtra(it);
+  pv.cur = it; pv.tries = 0; pv.att = 0; pv.started = false; pv.played = 0; pv.badAt = 0; pv.hadStall = false; pv.again = false; pv.decErr = 0; pv.resumeAt = 0; pv.base = 0; pv.recovering = false; pv.txTried = false; pv.forceTx = !!opts.tx; pv.noDirect = false; pv.runOk = 0; pv.curIdx = pv.list.findIndex(e => e.it && !e.h && sameItem(e.it, it));
+  if(!it.my){ if(!(pv.my && pv.my.auto && (it.base || it)===pv.my.it)) pv.my = null; if(!it.base) addRecent(it); }
+  if(!pv.myMode) $('#pvHost').textContent = it.px ? '🔀 ' + nameOf(it.px.r) : nameOf(pv.r) + (pv.r.username ? ' — ' + pv.r.username : '');
+  drawVirtual(); updateFavBtn(); loadExtra(it);
   startAttempt(it);
 }
 async function loadExtra(it){
-  const k = kindOf(it), r = pv.r, mine = it;
+  const k = kindOf(it), r = px(it).r, mine = it;
   $('#pvInfo').innerHTML = '';
-  if(pv.type!=='xtream') { showInfo({}, it.name); return; }
+  if(px(it).type!=='xtream') { showInfo({}, it.name); return; }
   try{
     if(k==='live'){
       showInfo({}, it.name);
@@ -5885,9 +6045,9 @@ async function loadExtra(it){
     } else if(pv.curSeries && it.plot){ showInfo({cover:it.img, plot:it.plot, duration:it.dur}, it.name); }
   }catch(e){}
 }
-function isHlsUrl(it, att){ return att.ext==='m3u8' || (pv.type==='m3u' && /\.m3u8?(\?|$)/i.test(it.ou||'')); }
+function isHlsUrl(it, att){ return att.ext==='m3u8' || (px(it).type==='m3u' && /\.m3u8?(\?|$)/i.test(it.ou||'')); }
 // رابط فيلم داخل قائمة M3U (ليس بثاً حياً)
-const isLiveItem = it => kindOf(it)==='live' && !(pv.type==='m3u' && /\/(movie|series)\/|\.(mp4|mkv|avi|mov|m4v|webm|mpe?g|wmv)(\?|$)/i.test(it.ou||''));
+const isLiveItem = it => kindOf(it)==='live' && !(px(it).type==='m3u' && /\/(movie|series)\/|\.(mp4|mkv|avi|mov|m4v|webm|mpe?g|wmv)(\?|$)/i.test(it.ou||''));
 function bufAhead(v){
   try{ const t = v.currentTime, b = v.buffered; for(let i=0;i<b.length;i++) if(b.start(i) <= t+0.15 && b.end(i) > t) return b.end(i)-t; }catch(e){}
   return 0;
@@ -5962,7 +6122,7 @@ async function startAttempt(it){
     const ahead = bufAhead(v);
     if(Math.abs(v.currentTime-lastT) >= (nudged ? 0.6 : 0.01)){
       lastT = v.currentTime; still = 0; nudged = 0; pv.played++; pv.runOk = (pv.runOk||0)+1;
-      if(it.my && pv.runOk === 10) myGood();
+      if(pv.runOk === 10 && live){ if(canHop(it)) myGood(); else if(!it.my) autoFind(it); }
       if(pv.runOk >= 20){ pv.tries = 0; pv.badAt = 0; if(pv.runOk % 300 === 0) pv.decErr = 0; }
       if(told){ told = false; pvMsg('يعمل: '+(it.name||'')); }
       if(live && pv.mode!=='hls'){                          // مخزون صغير: إبطاء غير ملحوظ حتى يتكوّن مخزون يغطي أي انقطاع
@@ -5974,7 +6134,7 @@ async function startAttempt(it){
     still++; pv.runOk = 0; if(still > 1) pv.hadStall = true;
     if((pv.mode==='mpegts' || /^transcode/.test(pv.mode) || pv.mode==='hls') && (ahead > 0.6 || v.buffered.length > 1) && still % 3 === 0 && nudged < 4){ nudged++; nudge(v); lastT = v.currentTime; }
     if(still === 3 && ahead < 0.6){ told = true; pvMsg('⏳ السيرفر توقف عن الإرسال — جاري إعادة الوصل تلقائياً...'); }
-    const lim = it.my && myOthers() ? 9 : ahead > 1 ? 16 : pv.mode==='vod-direct' ? (v.seeking ? 15 : 8) : pv.mode==='hls' ? 40 : live ? 45 : 65;
+    const lim = canHop(it) && myOthers() ? 9 : ahead > 1 ? 16 : pv.mode==='vod-direct' ? (v.seeking ? 15 : 8) : pv.mode==='hls' ? 40 : live ? 45 : 65;
     if(still >= lim){ still = 0; onFail(it, 'stall'); }
   }, 1000);
   clearTimeout(pvTimers.start);
@@ -5983,15 +6143,15 @@ async function startAttempt(it){
   const onTimeout = () => {
     if(!(pv && pv.cur===it && !pv.started)) return;
     const gotData = v.readyState >= 2 || (v.buffered && v.buffered.length) || (pv.player && pv.player.statisticsInfo && pv.player.statisticsInfo.speed > 0);
-    if(gotData && !extended){ extended = true; pvTimers.start = setTimeout(onTimeout, it.my && myOthers() ? 6000 : 15000); return; }   // البيانات تصل — امنحه وقتاً إضافياً
+    if(gotData && !extended){ extended = true; pvTimers.start = setTimeout(onTimeout, canHop(it) && myOthers() ? 6000 : 15000); return; }   // البيانات تصل — امنحه وقتاً إضافياً
     onFail(it, 'timeout');
   };
-  pvTimers.start = setTimeout(onTimeout, direct ? 9000 : it.my && myOthers() ? 12000 : 25000);
+  pvTimers.start = setTimeout(onTimeout, direct ? 9000 : canHop(it) && myOthers() ? 12000 : 25000);
   if(!pv.played) pvMsg('جاري التشغيل: ' + (it.name||''));
   try{
     if(pv.forceTx){ await playTranscode(it, url); return; }
     if(isHlsUrl(it, att)) { pv.mode='hls'; await playHls(v, url, it); }
-    else if(live && (att.ext==='ts' || pv.type==='stalker' || pv.type==='m3u')){ pv.mode='mpegts'; await playTs(v, url+'&live=1', true, it); }
+    else if(live && (att.ext==='ts' || px(it).type!=='xtream')){ pv.mode='mpegts'; await playTs(v, url+'&live=1', true, it); }
     else if(!live && pv.type==='xtream' && !proxyOf(pv.r) && !pv.r.ua && !pv.noDirect){   // الأفلام: مباشرة من السيرفر (أسرع)
       pv.mode='vod-direct'; v.src = directUrl(it); try{ await v.play(); }catch(e){}
     }
@@ -6049,12 +6209,12 @@ async function playTranscode(it, url){
   pv.mode = 'transcode-'+mode; pv.txTried = true;
   if(!live){ pv.base = Math.floor(pv.resumeAt || UI.resume[sk()+'|'+itemKey(it)] || 0); if(pv.base < 10) pv.base = 0; pv.resumeAt = 0; }
   const src = live && !isHlsUrl(it, attemptsOf(it)[Math.min(pv.att, attemptsOf(it).length-1)]) ? url+'&live=1' : url;
-  const turl = `/transcode?t=${window.__TOKEN__}&s=${pv.sid}&mode=${mode}&fmt=${live?'ts':'mp4'}${!live && pv.base ? '&ss='+pv.base : ''}&src=${encodeURIComponent(src)}`;
+  const turl = `/transcode?t=${window.__TOKEN__}&s=${px(it).sid}&mode=${mode}&fmt=${live?'ts':'mp4'}${!live && pv.base ? '&ss='+pv.base : ''}&src=${encodeURIComponent(src)}`;
   if(!pv.played) pvMsg((mode==='audio' ? 'تحويل الصوت فقط (الفيديو كما هو)' : 'تحويل الفيديو والصوت (قد يستهلك المعالج)') + ' عبر ffmpeg...');
   if(live) await playTs(v, turl, true, it); else { v.src = turl; try{ await v.play(); }catch(e){} }
 }
 async function onDecodeFail(it, att, url){
-  if(pv && pv.cur===it && it.my && !pv.txTried && mySwitch('decode')) return;
+  if(pv && pv.cur===it && canHop(it) && !pv.txTried && mySwitch('decode')) return;
   if(!pv || pv.cur!==it || pv.txTried) { if(pv && pv.cur===it) pvMsg('الترميز غير مدعوم داخل الأداة — استخدم «فتح خارجياً».'); return; }
   if(!CAPS.ffmpeg){ pvMsg('الترميز غير مدعوم (HEVC/AC3...). ثبّت ffmpeg لتفعيل التحويل اللحظي، أو استخدم «فتح خارجياً».'); return; }
   if(!isLiveItem(it)) pv.resumeAt = $('#pvVideo').currentTime || pv.resumeAt;
@@ -6080,7 +6240,7 @@ function recoverPlay(it, why){
 async function onFail(it, why){
   if(!pv || pv.cur!==it) return;
   clearTimeout(pvTimers.start);
-  if(it.my && mySwitch(why)) return;
+  if(canHop(it) && mySwitch(why)) return;
   const live = isLiveItem(it), atts = attemptsOf(it);
   if(pv.played >= 3 && recoverPlay(it, why)) return;
   const again = (ms) => { pvStop(); pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, ms); };
@@ -6289,7 +6449,7 @@ $('#pvExt').onclick = async () => {
   if(!(pv && pv.cur)) return toast('اختر عنصراً أولاً');
   const it = pv.cur, atts = attemptsOf(it);
   pvMsg('جاري الفتح في مشغّل خارجي...');
-  const useProxy = proxyOf(pv.r) || ($('#proxy').value||'').trim();
+  const useProxy = proxyOf(px(it).r) || ($('#proxy').value||'').trim();
   try{
     const res = await api('/api/open', {path:surl(it, atts[0].ext) + (isLiveItem(it) && !isHlsUrl(it, atts[0]) ? '&live=1' : ''), direct: useProxy ? '' : directUrl(it)});
     if(res.ok){ toast('يُفتح الآن في ' + (res.via||'المشغّل')); pvMsg('تم الإرسال إلى المشغّل الخارجي.'); }
@@ -6894,6 +7054,7 @@ function mySources(c){                                         // المصادر
   for(const x of c.srcs||[]){
     const en = rowEntry(x.k), r = en && en.r; if(!r || !['ok','pending'].includes(grp(r.state))) continue;
     let p = en.s + (Q_PTS[x.q] ?? 6);
+    if(x.same) p -= 60;                                       // حساب آخر على السيرفر نفسه: غالباً يتعطل معه
     if(x.pin) p += 200;
     if(x.ok && now-x.ok < 7*864e5) p += 25;
     if(x.bad){ const m = (now-x.bad)/60000; if(m < 10) p -= 120; else if(m < 1440 && !(x.ok > x.bad)) p -= 25; }
@@ -6912,6 +7073,7 @@ async function openMy(){
   $('#myGrp').style.display = ''; fillMyCats(UI.myCat);
   $('#myBar').style.display = ''; $('#mySrcRow').style.display = 'none'; $('#pvTx').style.display = CAPS.ffmpeg ? '' : 'none';
   $('#ov').classList.add('on'); tabLabels(); [...$('#pvTabs').children].forEach(t => t.classList.toggle('sel', t.dataset.k==='my')); buildList(); updateFavBtn();
+  if((UI.my||[]).length && UI.myKv!==MYKV && rows.some(r => grp(r.state)==='ok')){ UI.myKv = MYKV; mySync(UI.my); }   // المطابقة تحسّنت: ابحث من جديد مرة واحدة
   pvMsg((UI.my||[]).length ? 'اختر قناة — تبدأ من أفضل سيرفر، وإذا انقطعت تنتقل الأداة إلى غيره وحدها.' : 'قائمتك فارغة.');
 }
 function myLeave(){ PK = null; $('#myBar').style.display = $('#myGrp').style.display = 'none'; $('#pvSrv').style.display = $('#pvGroups').style.display = $('#pvFav').style.display = ''; }
@@ -6920,20 +7082,23 @@ function mySrcList(){
   $('#mySrc').innerHTML = mySources(m.c).map(({x,r}) => `<option value="${esc(srcId(x))}" ${m.x && srcId(m.x)===srcId(x)?'selected':''}>${esc(nameOf(r))}${r.username ? ' · '+esc(UI.priv ? '•••' : r.username) : ''}${x.q ? ' — '+esc(x.q.toUpperCase()) : ''}${x.pin ? ' 📌' : ''}</option>`).join('');
 }
 async function playMy(id, sid){
-  const c = myChan(id); if(!c || !pv) return;
+  const c = pv && pv.my && pv.my.auto && pv.my.c.id===id ? pv.my.c : myChan(id); if(!c || !pv) return;
   if(!pv.my || pv.my.c!==c || sid) pv.my = {c, tried:new Set(), rounds:0, x:null};
   const m = pv.my, list = mySources(c);
   const s = sid ? list.find(q => srcId(q.x)===sid) : list.find(q => !m.tried.has(srcId(q.x)));
+  if(!s && m.auto){ const o = m.it; pv.my = null; return playItem(o); }
   if(!s){
     pvStop(); pv.cur = {id:'my'+id, my:id, kind:'live', name:c.name}; drawVirtual(); mySrcList();
     pvMsg(list.length ? 'لا يعمل أي مصدر لهذه القناة الآن.' : 'لا يوجد سيرفر يعمل فيه هذه القناة — اضغط 🔄 للبحث عنها من جديد.'); return;
   }
   m.tried.add(srcId(s.x)); m.x = s.x;
   const me = pv, tok = m.tok = {};
-  pvStop(); pv.cur = null;
+  if(m.auto && s.x.k===favKey(pv.r)) return playItem(m.it);          // عاد الدور على السيرفر الأصلي
+  pvStop(); if(!m.auto) pv.cur = null;
   pvMsg(`جاري التشغيل من ${nameOf(s.r)}...`);
   let reg; try{ reg = await regSrv(s.r); }catch(e){ return pvMsg('تعذر تجهيز السيرفر.'); }
   if(pv!==me || pv.my!==m || m.tok!==tok) return;
+  if(m.auto) return playItem({id:s.x.id, name:m.it.name, kind:'live', ext:s.x.ext||'', cmd:s.x.cmd, ou:s.x.ou, icon:m.it.icon||'', base:m.it, px:{r:s.r, type:s.r.type||'xtream', sid:reg}});
   pv.r = s.r; pv.type = s.r.type||'xtream'; pv.sid = reg;
   $('#pvHost').textContent = nameOf(s.r);
   mySrcList();
@@ -6953,9 +7118,9 @@ function mySwitch(why){
   }
   pv.recovering = true; pvStop();
   const nx = mySources(m.c).find(s => !m.tried.has(srcId(s.x)));
-  toast(`🔀 انقطعت من ${from ? nameOf(rowOfKey(from.k)||{host:''}) : ''} — الانتقال إلى ${nameOf(nx.r)}`, null, null, 4000);
+  toast(`🔀 انقطعت من ${from ? nameOf(rowOfKey(from.k)||{host:''}) : ''} — الانتقال إلى ${nameOf(nx.r)}`, m.auto ? '↩ السيرفر الأصلي' : null, m.auto ? () => { if(pv && pv.my===m){ pv.my = null; playItem(m.it); } } : null, m.auto ? 7000 : 4000);
   pvMsg(`انتقال تلقائي إلى ${nameOf(nx.r)}...`);
-  try{ api('/api/log', {op:'add', msg:`قنواتي «${m.c.name}»: انتقال تلقائي — ${why}`}); }catch(e){}
+  try{ api('/api/log', {op:'add', msg:`${m.auto ? 'القناة' : 'قنواتي'} «${m.c.name}»: انتقال تلقائي — ${why}`}); }catch(e){}
   pvTimers.re = setTimeout(() => { if(pv && pv.my===m) playMy(m.c.id); }, 200);
   return true;
 }
@@ -6963,6 +7128,48 @@ function myGood(){                                            // المصدر ي
   const m = pv.my; if(!m || !m.x) return;
   m.x.ok = Date.now(); delete m.x.bad; m.rounds = 0; m.tried = new Set([srcId(m.x)]); saveSoon();
 }
+// ---- الانتقال التلقائي عند التشغيل من قائمة سيرفر عادية (يُفعّل من الإعدادات) ----
+const canHop = it => !!it.my || !!(pv && pv.my && pv.my.auto && SET.auto_switch!==false && pv.my.it===(it.base||it));
+const autoMem = new Map();
+async function autoFind(it){                                  // يجهّز البدائل في الخلفية بعد 10 ثوانٍ من المشاهدة
+  if(SET.auto_switch===false || !pv || pv.myMode || it.base || pv.my) return;
+  const me = pv, hk = favKey(pv.r), home = {k:hk, id:it.id, name:it.name, ext:it.ext, cmd:it.cmd, ou:it.ou}, mk = srcId(home), hh = hostOf(pv.r);
+  let mem = autoMem.get(mk);
+  if(!mem || Date.now()-mem.t > 1200000){
+    const own = (UI.my||[]).find(c => (c.srcs||[]).some(x => srcId(x)===mk));
+    let srcs = own ? own.srcs.filter(x => srcId(x)!==mk).map(x => Object.assign({}, x)) : [];
+    if(!srcs.length) try{
+      const key = (await myKeys([{name:it.name, cat:catNm(it)}]))[0][0];
+      const l = rows.filter(r => grp(r.state)==='ok' && favKey(r)!==hk).map(r => ({r, same:hostOf(r)===hh, s:(scoreOf(r)??0)})).sort((a,b) => a.same-b.same || b.s-a.s).slice(0, 15);
+      let i = 0;
+      const w = async () => { while(i < l.length && srcs.length < 6 && pv===me && pv.cur && (pv.cur.base||pv.cur)===it){
+        const {r, same} = l[i++];
+        try{ const o = await api('/api/mychan', checkPayload(r, {names:[it.name], keys:{[it.name]:key}, timeout:20})), x = ((o.found||{})[it.name]||[])[0];
+          if(x) srcs.push({k:favKey(r), id:x.id, name:x.name, ext:x.ext, cmd:x.cmd, ou:x.ou, q:x.q, same}); }catch(e){}
+      } };
+      await Promise.all([w(), w()]);
+    }catch(e){}
+    if(pv!==me || !pv.cur || (pv.cur.base||pv.cur)!==it) return;      // غيّر القناة أثناء البحث
+    mem = {t:Date.now(), srcs}; autoMem.set(mk, mem); if(autoMem.size > 60) autoMem.delete(autoMem.keys().next().value);
+  }
+  if(pv!==me || pv.my || (pv.cur.base||pv.cur)!==it) return;
+  const c = {id:'~'+mk, name:it.name, srcs:[home, ...mem.srcs]};
+  if(mySources(c).length < 2) return;
+  pv.my = {auto:true, it, c, x:home, tried:new Set([mk]), rounds:0};
+  if($('#pvMsg').textContent==='يعمل: '+(it.name||'')) pvMsg(`يعمل: ${it.name} — بدائل جاهزة عند الانقطاع: ${mySources(c).length-1}`);
+}
+
+const MYKV = 3;                                               // نسخة طريقة توحيد الأسماء: عند تغيّرها تُحسب المفاتيح من جديد
+const catNm = it => { const d = pv && pv.data && pv.data.live; return it.cat==null ? '' : String((d && d.cats && d.cats[it.cat]) || it.cat); };
+async function myKeys(items){
+  let k = []; if(items.length) try{ k = (await api('/api/chankeys', {names:items.map(x => x.name), cats:items.map(x => x.cat||'')})).keys || []; }catch(e){}
+  return items.map((x,i) => k[i] || [jnorm(x.name), '']);
+}
+async function myFixKeys(){
+  const old = (UI.my||[]).filter(c => c.kv!==MYKV); if(!old.length) return;
+  const k = await myKeys(old); old.forEach((c,i) => { c.key = k[i][0]; c.kv = MYKV; });
+}
+const isNo = (c, x) => (c.no||[]).includes(srcId(x));
 let mySyncing = false, mySyncQ = [];
 // حد معقول للمصادر المحفوظة حتى لا يتضخم ملف الجلسة مع القوائم الكبيرة
 function myTrim(c){
@@ -6975,16 +7182,17 @@ async function mySync(chs, force){                           // يبحث عن ا
   if(!chs.length) return;
   if(!list.length){ say('لا توجد سيرفرات شغالة — افحص السيرفرات أولاً.'); return; }
   if(mySyncing){ if(force) return toast('البحث جارٍ بالفعل'); mySyncQ.push(...chs); return; }      // يُبحث عنها بعد انتهاء البحث الجاري
-  mySyncing = true; let i = 0, done = 0, fail = 0, drawn = 0;
+  mySyncing = true; let i = 0, done = 0, fail = 0, drawn = 0; await myFixKeys();
+  const names = chs.map(c => c.name), keys = {}, alts = {}; chs.forEach(c => { keys[c.name] = c.key; if((c.alt||[]).length) alts[c.name] = c.alt.map(a => a.key); });
   say(`🔎 البحث في ${list.length} سيرفر...`);
   async function w(){
     while(i < list.length){
       const r = list[i++], k = favKey(r);
       try{
-        const o = await api('/api/mychan', checkPayload(r, {names:chs.map(c => c.name), force:!!force, timeout:25}));
+        const o = await api('/api/mychan', checkPayload(r, {names, keys, alts, force:!!force, timeout:25}));
         if(o.found) chs.forEach(c => {
           const old = new Map((c.srcs||[]).filter(x => x.k===k).map(x => [srcId(x), x]));
-          const got = (o.found[c.name]||[]).map(x => { const n = {k, id:x.id, name:x.name, ext:x.ext, cmd:x.cmd, ou:x.ou, q:x.q}; const p = old.get(srcId(n)); return p ? Object.assign(p, n) : n; });
+          const got = (o.found[c.name]||[]).map(x => { const n = {k, id:x.id, name:x.name, ext:x.ext, cmd:x.cmd, ou:x.ou, q:x.q, key:x.key}; const p = old.get(srcId(n)); return p ? Object.assign(p, n) : n; }).filter(x => !isNo(c, x));
           // مصدر مثبّت أو أضافه المستخدم بنفسه يبقى حتى لو اختلف اسمه
           old.forEach((x, id) => { if((x.pin || x.own) && !got.some(g => srcId(g)===id)) got.push(x); });
           c.srcs = (c.srcs||[]).filter(x => x.k!==k).concat(got);
@@ -7004,17 +7212,14 @@ async function mySync(chs, force){                           // يبحث عن ا
 }
 // إضافة قناة أو أكثر. «beIN 1 FHD» و«beIN 1 HD» تصبحان قناة واحدة بمصدرين. يعيد {made:[الجديدة], had:[الموجودة]}
 async function myAddMany(items, grps){
-  UI.my = UI.my || []; const old = UI.my.filter(c => !c.key), made = new Set(), had = new Set();
-  let keys = [];
-  try{ keys = (await api('/api/chankeys', {names:[...old.map(c => c.name), ...items.map(x => x.name)]})).keys || []; }catch(e){}
-  const kq = (i, n) => keys[i] || [jnorm(n), ''];
-  old.forEach((c,i) => { c.key = kq(i, c.name)[0]; });
-  const by = new Map(UI.my.map(c => [c.key, c]));
+  UI.my = UI.my || []; const made = new Set(), had = new Set();
+  await myFixKeys(); const keys = await myKeys(items), by = new Map();
+  UI.my.forEach(c => (c.alt||[]).forEach(a => by.set(a.key, c))); UI.my.forEach(c => by.set(c.key, c));
   items.forEach((x,i) => {
-    const [key, q] = kq(old.length+i, x.name); let c = by.get(key);
-    if(!c){ c = {id:Date.now().toString(36)+Math.random().toString(36).slice(2,8), key, name:String(x.name).trim(), icon:x.icon||'', srcs:[]}; UI.my.push(c); by.set(key, c); made.add(c); }
+    const [key, q] = keys[i]; let c = by.get(key);
+    if(!c){ c = {id:Date.now().toString(36)+Math.random().toString(36).slice(2,8), key, kv:MYKV, name:String(x.name).trim(), icon:x.icon||'', srcs:[]}; UI.my.push(c); by.set(key, c); made.add(c); }
     else if(!made.has(c)) had.add(c);
-    if(x.src && !c.srcs.some(y => srcId(y)===srcId(x.src))) c.srcs.push(Object.assign({}, x.src, {q}));
+    if(x.src){ if(c.no) c.no = c.no.filter(n => n!==srcId(x.src)); if(!c.srcs.some(y => srcId(y)===srcId(x.src))) c.srcs.push(Object.assign({}, x.src, {q, key})); }
     (grps||[]).forEach(g => { c.grps = c.grps || []; if(!c.grps.includes(g)) c.grps.push(g); });
   });
   saveSoon(); return {made:[...made], had:[...had]};
@@ -7027,6 +7232,62 @@ async function myAddFlow(items, grps){                        // إضافة + ب
   toast(t || 'لا يوجد ما يُضاف', pv && !pv.myMode ? '📺 فتح قنواتي' : null, pv && !pv.myMode ? openMy : null, 7000);
   if(made.length) await mySync(made);
 }
+
+// ---- مصادر القناة: ربط أسماء مختلفة يدوياً وفصل المصدر الخاطئ ----
+let LN = null;
+function openLinks(c){
+  LN = {c, res:new Map(), sel:new Set(), run:0}; $('#lnT').textContent = `🔗 مصادر «${c.name}»`; $('#lnQ').value = ''; $('#lnMsg').textContent = '';
+  $('#lnk').classList.add('on'); drawLinks(); drawNear(); findNear();
+}
+function drawLinks(){
+  const c = LN.c, ok = new Set(mySources(c).map(s => srcId(s.x)));
+  const l = (c.srcs||[]).map((x,i) => ({x, i, r:rowOfKey(x.k)})).filter(e => e.r).sort((a,b) => ok.has(srcId(b.x))-ok.has(srcId(a.x)));
+  $('#lnSrc').innerHTML = l.map(({x,i,r}) => `<div class="mgr" data-i="${i}" style="${ok.has(srcId(x))?'':'opacity:.5'}"><span title="${esc(x.name||'')}">${esc(x.name||'')}</span><span class="small">${esc(nameOf(r))}${ok.has(srcId(x))?'':' (لا يعمل الآن)'}</span><button class="sec" data-a="no" title="ليست القناة نفسها">✕ فصل</button></div>`).join('') || '<div class="small" style="padding:8px">لا توجد مصادر بعد.</div>';
+  $('#lnAlt').innerHTML = (c.alt||[]).length ? '<span class="small">أسماء ربطتها:</span>' + c.alt.map((a,i) => `<button class="sec" data-i="${i}" title="إلغاء الربط">${esc(a.name)} ✕</button>`).join('') : '';
+}
+async function findNear(){
+  const me = LN, run = ++me.run, c = me.c, text = $('#lnQ').value.trim(), list = rows.filter(r => grp(r.state)==='ok'), say = t => { if(LN===me && me.run===run) $('#lnMsg').textContent = t; };
+  me.res = new Map([...me.res].filter(e => me.sel.has(e[0]))); drawNear();
+  if(!list.length) return say('لا توجد سيرفرات شغالة — افحص السيرفرات أولاً.');
+  await myFixKeys(); const have = [c.key, ...(c.alt||[]).map(a => a.key)]; let i = 0, done = 0, t0 = 0;
+  const w = async () => { while(i < list.length && LN===me && me.run===run){
+    const r = list[i++], k = favKey(r);
+    try{ const o = await api('/api/chnear', checkPayload(r, {have, text, timeout:25}));
+      if(LN!==me || me.run!==run) return;
+      (o.near||[]).forEach(x => { let g = me.res.get(x.key); if(!g) me.res.set(x.key, g = {key:x.key, name:x.name, cat:x.cat||'', score:0, srcs:[]}); g.score = Math.max(g.score, x.score);
+        const n = {k, id:x.id, name:x.name, ext:x.ext, cmd:x.cmd, ou:x.ou, q:x.q, key:x.key}; if(!g.srcs.some(y => srcId(y)===srcId(n))) g.srcs.push(n); });
+    }catch(e){}
+    done++; say(`🔎 البحث: ${done}/${list.length}`); if(Date.now()-t0 > 500){ t0 = Date.now(); drawNear(); }
+  } };
+  await Promise.all(Array.from({length:Math.min(6, list.length)}, w));
+  if(LN===me && me.run===run){ drawNear(); say(me.res.size ? '' : text ? 'لم أجد اسماً يحتوي هذا النص.' : 'لا توجد أسماء قريبة. اكتب جزءاً من الاسم كما يظهر في السيرفر ثم «بحث».'); }
+}
+function drawNear(){
+  const l = [...LN.res.values()].sort((a,b) => LN.sel.has(b.key)-LN.sel.has(a.key) || b.score-a.score || b.srcs.length-a.srcs.length).slice(0, 80); LN.view = l;
+  $('#lnRes').innerHTML = l.map((g,i) => { const sv = [...new Set(g.srcs.map(x => x.k))].map(k => rowOfKey(k)).filter(Boolean).map(nameOf); return `<label class="mgr" data-i="${i}"><input type="checkbox" ${LN.sel.has(g.key)?'checked':''}><span class="nm">${esc(g.name)}${g.cat && /\D/.test(g.cat) ? ` <span class="small">${esc(g.cat)}</span>` : ''}</span><span class="small" title="${esc(sv.join('، '))}">${sv.length===1 ? esc(sv[0]) : 'في '+sv.length+' سيرفر'}</span></label>`; }).join('');
+  $('#lnSave').disabled = !LN.sel.size; $('#lnSave').textContent = LN.sel.size ? `🔗 ربط المحدد (${LN.sel.size})` : '🔗 ربط المحدد';
+}
+const lnDone = () => { saveSoon(); drawLinks(); if(pv && pv.myMode){ buildList(); mySrcList(); } };
+$('#lnRes').onchange = e => { const g = LN.view[+e.target.closest('.mgr').dataset.i]; if(e.target.checked) LN.sel.add(g.key); else LN.sel.delete(g.key); $('#lnSave').disabled = !LN.sel.size; $('#lnSave').textContent = LN.sel.size ? `🔗 ربط المحدد (${LN.sel.size})` : '🔗 ربط المحدد'; };
+$('#lnSave').onclick = () => {
+  const c = LN.c, gs = [...LN.sel].map(k => LN.res.get(k)).filter(Boolean); let n = 0;
+  gs.forEach(g => {
+    c.alt = (c.alt||[]).filter(a => a.key!==g.key).concat({name:g.name, key:g.key});
+    g.srcs.forEach(x => { if(c.no) c.no = c.no.filter(q => q!==srcId(x)); if(!(c.srcs = c.srcs||[]).some(y => srcId(y)===srcId(x))){ c.srcs.push(x); n++; } }); LN.res.delete(g.key);
+  });
+  LN.sel.clear(); myTrim(c); lnDone(); drawNear(); toast(`تم الربط — أُضيف ${n} مصدر إلى «${c.name}»`);
+};
+$('#lnSrc').onclick = e => {
+  const b = e.target.closest('[data-a=no]'); if(!b) return; const c = LN.c, x = c.srcs[+b.closest('.mgr').dataset.i], id = srcId(x);
+  c.srcs = c.srcs.filter(y => y!==x); c.no = [...(c.no||[]).filter(q => q!==id), id].slice(-200); lnDone();
+  if(pv && pv.my && pv.my.c===c && pv.my.x===x) playMy(c.id);        // كان يعمل الآن: انتقل إلى مصدر آخر
+  toast('فُصل المصدر عن القناة', '↩ تراجع', () => { c.no = c.no.filter(q => q!==id); c.srcs.push(x); saveSoon(); if(LN && LN.c===c) drawLinks(); if(pv && pv.myMode){ buildList(); mySrcList(); } });
+};
+$('#lnAlt').onclick = e => { const b = e.target.closest('[data-i]'); if(!b) return; const c = LN.c, a = c.alt.splice(+b.dataset.i, 1)[0]; c.srcs = c.srcs.filter(x => x.key!==a.key || x.pin); lnDone(); toast(`أُلغي ربط «${a.name}»`); };
+$('#lnGo').onclick = findNear;
+$('#lnQ').addEventListener('keydown', e => { if(e.key==='Enter'){ e.preventDefault(); findNear(); } });
+const lnClose = () => { LN = null; closeOv('#lnk'); }; $('#lnClose').onclick = lnClose;
+$('#myLnk').onclick = () => { if(pv && pv.my) openLinks(pv.my.c); };
 
 // ---- مجموعات قنواتي ----  القناة الواحدة يمكن أن تكون في أكثر من مجموعة (c.grps)
 function myGrps(){
@@ -7115,7 +7376,7 @@ $('#myTag').onclick = () => { if(pv && pv.my) openGrps({chs:[pv.my.c]}); };
 // ---- تحديد عدة قنوات ----  PK = {map: المفتاح -> القناة، last: آخر صف للتحديد المتتابع بزر Shift}
 const canPick = it => pv.myMode ? !!it.my : pv.view==='list' && !isFolder(it) && isLiveItem(it);
 const pkKey = it => pv.myMode ? it.my : favKey(pv.r)+'|'+itemKey(it);
-const pkItem = it => pv.myMode ? myChan(it.my) : {name:it.name, icon:it.icon||'', src:{k:favKey(pv.r), id:it.id, name:it.name, ext:it.ext, cmd:it.cmd, ou:it.ou, own:true}};
+const pkItem = it => pv.myMode ? myChan(it.my) : {name:it.name, cat:catNm(it), icon:it.icon||'', src:{k:favKey(pv.r), id:it.id, name:it.name, ext:it.ext, cmd:it.cmd, ou:it.ou, own:true}};
 function pkBar(){
   $('#pkBtn').classList.toggle('on', !!PK); $('#pkBar').style.display = PK ? '' : 'none'; if(!PK || !pv) return;
   const vis = pv.list.filter(e => e.it && canPick(e.it)), all = vis.length && vis.every(e => PK.map.has(pkKey(e.it))), n = PK.map.size;
@@ -7168,7 +7429,7 @@ const myMove = d => {                                         // داخل الم
 };
 $('#myUp').onclick = () => myMove(-1); $('#myDn').onclick = () => myMove(1);
 $('#pvMyAdd').onclick = () => {
-  if(!pv || !pv.cur || pv.myMode) return; const x = pkItem(pv.cur);
+  if(!pv || !pv.cur || pv.myMode) return; const x = pkItem(pv.cur.base || pv.cur);
   if(myGrps().length) openGrps({items:[x]}); else myAddFlow([x], []);
 };
 
@@ -7239,7 +7500,7 @@ async function loadSettings(){
 }
 function fillSettings(){
   $('#sTmo').value = SET.timeout; $('#sConc').value = SET.conc; $('#sDom').value = SET.per_domain; $('#sAuto').value = SET.auto_hours;
-  $('#sTestCh').value = SET.test_channels || ''; $('#sDeep').checked = !!SET.deep_default; $('#sCount').checked = !!SET.count_default; $('#sNoport').checked = SET.noport!==false; $('#sAdult').checked = SET.adult_scan!==false; $('#sEngine').value = SET.window_engine || 'auto'; $('#sUaAuto').checked = SET.ua_auto!==false; $('#sUpd').checked = SET.updates!==false; $('#sNotify').checked = SET.notify!==false; $('#sNotDays').value = SET.notify_days || 3; $('#sGpu').checked = SET.gpu!==false;
+  $('#sTestCh').value = SET.test_channels || ''; $('#sDeep').checked = !!SET.deep_default; $('#sCount').checked = !!SET.count_default; $('#sNoport').checked = SET.noport!==false; $('#sAdult').checked = SET.adult_scan!==false; $('#sEngine').value = SET.window_engine || 'auto'; $('#sUaAuto').checked = SET.ua_auto!==false; $('#sUpd').checked = SET.updates!==false; $('#sNotify').checked = SET.notify!==false; $('#sNotDays').value = SET.notify_days || 3; $('#sGpu').checked = SET.gpu!==false; $('#sSwitch').checked = SET.auto_switch!==false;
   $('#sPin2').style.display = CAPS.lock ? 'none' : ''; $('#sLockGo').textContent = CAPS.lock ? 'إلغاء القفل' : 'تفعيل القفل'; $('#sLockMsg').textContent = CAPS.lock ? 'القفل مفعّل' : '';
   $('#sPlayer').value = SET.ext_player || 'auto'; $('#sPlayerPath').value = SET.ext_player_path || ''; $('#sDirect').checked = !!SET.ext_direct; $('#sFfmpeg').value = SET.ffmpeg_path || '';
   const f = (n,p) => `${n}: ${p ? '✅' : '—'}`;
@@ -7271,7 +7532,7 @@ $('#bkmTb').onclick = async e => {
 };
 $('#sSave').onclick = async () => {
   const d = {timeout:+$('#sTmo').value||15, conc:+$('#sConc').value||8, per_domain:+$('#sDom').value||2, auto_hours:+$('#sAuto').value||0,
-    test_channels:$('#sTestCh').value.trim(), deep_default:$('#sDeep').checked, count_default:$('#sCount').checked, noport:$('#sNoport').checked, adult_scan:$('#sAdult').checked, window_engine:$('#sEngine').value, ua_auto:$('#sUaAuto').checked, updates:$('#sUpd').checked, notify:$('#sNotify').checked, notify_days:Math.max(1, +$('#sNotDays').value||3), gpu:$('#sGpu').checked, ext_player:$('#sPlayer').value,
+    test_channels:$('#sTestCh').value.trim(), deep_default:$('#sDeep').checked, count_default:$('#sCount').checked, noport:$('#sNoport').checked, adult_scan:$('#sAdult').checked, window_engine:$('#sEngine').value, ua_auto:$('#sUaAuto').checked, updates:$('#sUpd').checked, notify:$('#sNotify').checked, notify_days:Math.max(1, +$('#sNotDays').value||3), gpu:$('#sGpu').checked, auto_switch:$('#sSwitch').checked, ext_player:$('#sPlayer').value,
     ext_player_path:$('#sPlayerPath').value.trim(), ext_direct:$('#sDirect').checked, ffmpeg_path:$('#sFfmpeg').value.trim()};
   try{ const r = await api('/api/settings', {op:'set', data:d}); SET = Object.assign(SET, r.settings||d); CAPS = r.caps||CAPS; }catch(e){ return toast('تعذر الحفظ'); }
   $('#tmo').value = SET.timeout; $('#conc').value = SET.conc; $('#noport').checked = SET.noport!==false; render(); closeOv('#st'); toast('تم حفظ الإعدادات');
@@ -7393,6 +7654,7 @@ document.addEventListener('keydown', e => {
     if($('#fmenu').classList.contains('on')) return closeFMenu();
     if($('#grpm').classList.contains('on')) return closeOv('#grpm');
     if($('#mgm').classList.contains('on')) return closeOv('#mgm');
+    if($('#lnk').classList.contains('on')) return lnClose();
     if($('#ov').classList.contains('on') && PK) return pkEnd();
     if($('#ov').classList.contains('on')) return pvClose();
     for(const id of ['#qrm','#clnm','#bkm','#grpm','#uam','#dt','#ad','#st','#lg','#chm']) if($(id).classList.contains('on')){ closeOv(id); return; }
@@ -7906,14 +8168,17 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return {'ok': False, 'error': str(e)}
         if path == '/api/chankeys':                      # مفتاح القناة وجودتها، لدمج «FHD» و«HD» من القناة نفسها
-            return {'keys': [list(chan_key(str(x)[:200])) for x in (data.get('names') or [])[:5000]]}
-        if path == '/api/mychan':
+            cs = data.get('cats') or []
+            return {'keys': [list(chan_key(str(x)[:200], cs[i] if i < len(cs) else '')) for i, x in enumerate((data.get('names') or [])[:5000])]}
+        if path in ('/api/mychan', '/api/chnear'):
             typ = data.get('type') or 'xtream'
             hk = data.get('portal') if typ == 'stalker' else (data.get('url') if typ == 'm3u' else data.get('host'))
             names = [str(x)[:200] for x in (data.get('names') or [])][:3000]
             with _dom_sem(hk):
                 try:
-                    return {'found': find_channels(data, names, max(5, min(90, int(data.get('timeout') or 25))), bool(data.get('force')))}
+                    if path == '/api/chnear':
+                        return {'near': near_channels(data, data.get('have') or [], sget('text')[:200])}
+                    return {'found': find_channels(data, names, max(5, min(90, int(data.get('timeout') or 25))), bool(data.get('force')), data.get('alts'), data.get('keys'))}
                 except Exception as e:
                     return {'error': (str(e) if isinstance(e, RuntimeError) else _net_reason(e))[:150]}
         if path == '/api/chsearch':

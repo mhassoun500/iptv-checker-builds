@@ -522,6 +522,43 @@ class TestChannels(unittest.TestCase):
         self.assertEqual(r['x9'], [])
 
 
+class TestChanSpelling(unittest.TestCase):
+    """الأسماء ليست موحدة بين السيرفرات: ما يجب أن يتطابق وما يجب ألا يُخلط."""
+    def k(self, n, c=''):
+        return ic.chan_key(n, c)[0]
+
+    def test_same(self):
+        for base, others in {
+                'beIN Sports 1': ['BEIN 1', 'beIN Sports 01', 'AR beIN Sports 1', 'beIN Sports 1 Arabic', 'beIN Sports Arabic 1', 'بي ان سبورت ١', 'QA| beIN 1 FHD'],
+                'Al Jazeera': ['الجزيرة HD', 'AR: AlJazeera', 'Al-Jazeera Arabic', 'قناة الجزيرة'],
+                'MBC 1': ['ام بي سي 1', 'MBC One', 'KSA: MBC1 HD'], 'Abu Dhabi Sports 1': ['AD Sports 1', 'ابوظبي الرياضية 1'],
+                'Quran TV': ['القرآن الكريم'], 'Sky Sports F1': ['UK| Sky Sports F1 UHD']}.items():
+            for o in others:
+                self.assertEqual(self.k(o), self.k(base), (base, o))
+
+    def test_different(self):
+        for a, b in (('beIN Sports 1', 'beIN Sports Max 1'), ('beIN Sports 1', 'beIN Sports 11'), ('BBC', 'BBC Arabic'), ('CNN', 'CNN Arabic'),
+                     ('Al Jazeera', 'Al Jazeera English'), ('KSA Sports 1', 'UAE Sports 1'), ('العربية', 'العربية الحدث'), ('العربية', 'العربي'),
+                     ('beIN Sports 1', 'FR| beIN Sports 1'), ('beIN Sports 1', 'beIN Sports 1 English'), ('LA 7', '7')):
+            self.assertNotEqual(self.k(a), self.k(b), (a, b))
+
+    def test_region_from_category(self):
+        self.assertEqual(self.k('beIN Sports 1', 'FR| SPORTS'), self.k('FR| beIN Sports 1'))
+        self.assertEqual(self.k('AR| beIN Sports 1', 'FRANCE'), self.k('beIN Sports 1'))
+
+    def test_near_and_links(self):
+        items = [{'name': n, 'id': i, 'cat': ''} for i, n in enumerate(['BN SPORT 1', 'beIN Sports 1', 'beIN Sports 2', 'XYZ Riyadiya', 'CNN'])]
+        old, ic._channel_list = ic._channel_list, lambda *a, **k: items
+        try:
+            near = ic.near_channels({}, ['beinsport1'])
+            self.assertEqual([x['id'] for x in near], [0])
+            self.assertEqual([x['id'] for x in ic.near_channels({}, ['beinsport1'], 'riya')], [3])
+            r = ic.find_channels({}, ['A'], alts={'A': ['xyzriyadiya']}, keys={'A': 'beinsport1'})
+            self.assertEqual(sorted(x['id'] for x in r['A']), [1, 3])
+        finally:
+            ic._channel_list = old
+
+
 class TestChanKeysApi(unittest.TestCase):
     def test_bulk_keys_merge_qualities(self):
         srv = ic.ThreadingHTTPServer(('127.0.0.1', 0), ic.Handler)
