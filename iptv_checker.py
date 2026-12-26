@@ -38,7 +38,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.3"
+VERSION = "8.4"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -4196,7 +4196,31 @@ body.nfs #pvVideo{width:100vw;height:100vh;max-height:100vh;border-radius:0}
 .pvinfo{display:flex;gap:10px;align-items:flex-start;font-size:13px}
 .pvinfo img{max-height:130px;border-radius:6px;flex:0 0 auto}
 .pvinfo .pt{color:var(--mute);font-size:12px;line-height:1.5;max-height:7.5em;overflow:auto}
-.logo{flex:0 0 auto}
+.logo{flex:0 0 auto;position:relative;width:44px;height:44px}
+.logo svg,.spb svg,#pvLoad svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+/* اللوجو المتحرك: كل جزء متحرك طبقة مستقلة، فيبقى سلساً حتى والصفحة مشغولة */
+.lgt{transform-origin:71.875% 53.125%}
+body.chk .lgt{animation:mospin 1.5s ease-in-out infinite;will-change:transform}
+@keyframes mospin{0%,15%{transform:rotate(0)}70%,100%{transform:rotate(360deg)}}
+#spl{position:fixed;inset:0;z-index:950;display:grid;place-items:center;background:var(--bg);pointer-events:none;animation:mospl .3s ease 1.5s both}
+.nospl #spl{display:none}
+.spb{position:relative;width:168px;height:168px;border-radius:22.66%;overflow:hidden;background:#1557F0;direction:ltr}
+.spo{position:absolute;inset:0;will-change:transform;animation:moin 1.25s linear .1s both}
+.spo i{position:absolute;top:0;bottom:0;left:71.875%;width:250%;background:#1557F0}
+@keyframes mospl{to{opacity:0;visibility:hidden}}
+@keyframes moin{0%{transform:translateX(-92%);animation-timing-function:cubic-bezier(.45,.05,.3,1)}78%{transform:translateX(3.1%);animation-timing-function:ease-in-out}100%{transform:none}}
+#pvLoad{position:absolute;inset:0;display:none;place-items:center;pointer-events:none;z-index:4}
+.vwrap.ld #pvLoad{display:grid;animation:mofade .25s ease .25s both}
+#pvLoad{direction:ltr}
+#pvLoad>div{background:#0b0f14;border-radius:22px;padding:26px 34px;width:clamp(170px,26%,270px);box-sizing:border-box}   /* خلفية معتمة تغطي مؤشر المتصفح الأصلي */
+#pvLoad>div>div{position:relative;aspect-ratio:398/204}
+#pvLoad svg{overflow:visible;transform-origin:78.4% 57.85%}
+.vwrap.ld .ldr{animation:moring 1.4s ease-out infinite}
+.vwrap.ld .ldo{animation:mopulse 1.4s ease-in-out infinite}
+@keyframes mofade{from{opacity:0}}
+@keyframes moring{0%{opacity:.8;transform:scale(1)}80%,100%{opacity:0;transform:scale(1.5)}}
+@keyframes mopulse{0%,100%{transform:scale(1)}50%{transform:scale(.9)}}
+@media (prefers-reduced-motion:reduce){#spl{display:none}body.chk .lgt,.vwrap.ld .ldr,.vwrap.ld .ldo{animation:none}.ldr{opacity:0}}
 .hact{margin-inline-start:auto;display:flex;gap:6px;flex-wrap:wrap}
 #upd{display:none;background:#16325c;border:1px solid var(--acc);border-radius:8px;padding:8px 12px;margin:12px 24px 0;color:#bfdbfe}
 #upd.on{display:block}
@@ -4276,24 +4300,10 @@ body.compact #inCard{display:none}
 </style>
 </head>
 <body>
+<script>try{ if(sessionStorage.mospl) document.documentElement.classList.add('nospl'); sessionStorage.mospl = 1; }catch(e){}</script>
+<div id="spl" aria-hidden="true"><div class="spb"><svg viewBox="0 0 512 512"><path d="M82 332V180L162 270L242 180V332" fill="none" stroke="#fff" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/></svg><div class="spo"><i></i><svg viewBox="0 0 512 512"><circle cx="368" cy="272" r="82" fill="#FFC23C"/><path d="M348.2 237.4L408.7 272L348.2 306.6Z" fill="#0B3BC4" stroke="#0B3BC4" stroke-width="10" stroke-linejoin="round"/></svg></div></div></div>
 <header>
-  <svg class="logo" viewBox="0 0 64 64" width="40" height="40" aria-hidden="true">
-  <defs>
-    <linearGradient id="lg-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#16202b"/><stop offset="1" stop-color="#0a0f14"/></linearGradient>
-    <linearGradient id="lg-scr" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient>
-    <linearGradient id="lg-ok" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4ade80"/><stop offset="1" stop-color="#16a34a"/></linearGradient>
-  </defs>
-  <rect width="64" height="64" rx="14" fill="url(#lg-bg)"/>
-  <path d="M24 10.5l8 6.5 8-6.5" fill="none" stroke="#93c5fd" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="8" y="17" width="48" height="32" rx="6" fill="url(#lg-scr)"/>
-  <rect x="11.5" y="20.5" width="41" height="25" rx="3.5" fill="#0b1220"/>
-  <path d="M14.5 40.5V26.5l6.3 8.2 6.3-8.2v14" fill="none" stroke="#e6edf3" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="34.6" cy="34.6" r="5" fill="none" stroke="#60a5fa" stroke-width="3.6"/>
-  <rect x="25" y="51.5" width="14" height="3" rx="1.5" fill="#3b82f6"/>
-  <circle cx="48" cy="45" r="11" fill="#0a0f14"/>
-  <circle cx="48" cy="45" r="9" fill="url(#lg-ok)"/>
-  <path d="M43.6 45.2l3.1 3.1 5.8-6.3" fill="none" stroke="#fff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>
+  <div class="logo" aria-hidden="true"><svg viewBox="0 0 512 512"><rect width="512" height="512" rx="116" fill="#1557F0"/><path d="M82 332V180L162 270L242 180V332" fill="none" stroke="#fff" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/><circle cx="368" cy="272" r="82" fill="#FFC23C"/></svg><svg viewBox="0 0 512 512" class="lgt"><path d="M348.2 237.4L408.7 272L348.2 306.6Z" fill="#0B3BC4" stroke="#0B3BC4" stroke-width="10" stroke-linejoin="round"/></svg></div>
   <div>
     <h1 class="ltr" style="letter-spacing:.3px">Mo <span style="color:var(--acc)">IPTV</span> Checker</h1>
     <span class="small">فاحص سيرفرات IPTV — يعمل محلياً على جهازك — الإصدار <span class="ltr">__VER__</span></span>
@@ -4449,6 +4459,7 @@ http://example.com:8080/live/USER/PASS/12345.ts"></textarea>
       <div class="mvid">
         <div class="vwrap" id="pvWrap">
           <video id="pvVideo" controls autoplay playsinline></video>
+          <div id="pvLoad" aria-hidden="true"><div><div><svg viewBox="56 154 398 204" class="ldr"><circle cx="368" cy="272" r="82" fill="none" stroke="#FFC23C" stroke-width="12"/></svg><svg viewBox="56 154 398 204"><path d="M82 332V180L162 270L242 180V332" fill="none" stroke="#fff" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/></svg><svg viewBox="56 154 398 204" class="ldo"><circle cx="368" cy="272" r="82" fill="#FFC23C"/><path d="M348.2 237.4L408.7 272L348.2 306.6Z" fill="#0B3BC4" stroke="#0B3BC4" stroke-width="10" stroke-linejoin="round"/></svg></div></div></div>
           <div class="pvstats" id="pvStats"></div>
           <button class="vfs" id="pvFs2" title="ملء الشاشة (أو اضغط على الفيديو مرتين)">⛶</button>
         </div>
@@ -5085,7 +5096,7 @@ function flush(){
 }
 
 function setBtns(){
-  $('#btnStop').disabled = !running;
+  $('#btnStop').disabled = !running; document.body.classList.toggle('chk', running);
   ['#btnGo','#btnExtract','#btnCheckAll','#btnRecheck','#btnClear','#btnClearText','#bkCheck','#btnChSearch'].forEach(s => { const e=$(s); if(e) e.disabled = running; });
 }
 
@@ -5760,11 +5771,13 @@ function attemptsOf(it){
   return [{ext:it.ext||'mp4'}];
 }
 const pvMsg = t => $('#pvMsg').textContent = t;
+const pvLoad = on => $('#pvWrap').classList.toggle('ld', !!on);              // اللوجو المتحرك فوق الفيديو أثناء التحميل
+const pvWait = (fn, ms) => { pvLoad(true); return setTimeout(fn, ms); };     // إعادة محاولة قادمة: ما زلنا نحمّل
 
 function pvStop(keepTimers){
   const v=$('#pvVideo');
   if(pv){ if(pv.player){ try{pv.player.destroy();}catch(e){} pv.player=null; } if(pv.hls){ try{pv.hls.destroy();}catch(e){} pv.hls=null; } }
-  try{ v.pause(); v.removeAttribute('src'); v.load(); }catch(e){}
+  pvLoad(false); try{ v.pause(); v.removeAttribute('src'); v.load(); }catch(e){}
   Object.values(pvTimers).forEach(clearTimeout); Object.values(pvTimers).forEach(clearInterval); pvTimers = {};
   v.onerror = v.onplaying = v.onloadedmetadata = v.ontimeupdate = v.onended = v.onstalled = v.onpause = v.onplay = null; try{ v.playbackRate = 1; }catch(e){}
 }
@@ -6072,15 +6085,15 @@ async function startAttempt(it){
   const v = $('#pvVideo'), live = isLiveItem(it);
   const atts = attemptsOf(it), att = atts[Math.min(pv.att, atts.length-1)];
   const url = surl(it, att.ext) + (pv.again || pv.played ? '&rs=1' : '');      // rs: كان يعمل قبل قليل — اصبر على رفض مؤقت
-  pv.recovering = false; pv.parked = false; pv.started = false;
+  pv.recovering = false; pv.parked = false; pv.started = false; pvLoad(true);
   v.volume = UI.vol ?? 1;
-  v.onplaying = () => { pv.started = true; clearTimeout(pvTimers.start); clearTimeout(pvTimers.park); keepAwake(true); pvMsg('يعمل: '+(it.name||'')); };
+  v.onplaying = () => { pv.started = true; pvLoad(false); clearTimeout(pvTimers.start); clearTimeout(pvTimers.park); keepAwake(true); pvMsg('يعمل: '+(it.name||'')); };
   v.onerror = () => {
     if(!pv || pv.cur!==it || pv.recovering) return;
     if(pv.played < 3 && pv.mode==='vod-direct'){                       // فشل المباشر — عبر الوسيط (ومن نفس الموضع إن كان قد بدأ)
       const was = pv.started; pv.noDirect = true; if(was){ pv.resumeAt = v.currentTime; pv.again = true; }
       pvStop(); if(!was) return startAttempt(it);
-      pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, 800); return;
+      pvTimers.re = pvWait(() => { if(pv && pv.cur===it) startAttempt(it); }, 800); return;
     }
     const c = v.error && v.error.code;
     if(pv.played >= 3){                                     // كان يعمل: استكمل من نفس الموضع ولا تعتبرها مشكلة ترميز
@@ -6118,13 +6131,13 @@ async function startAttempt(it){
   clearInterval(pvTimers.watch); let lastT = -1, still = 0, told = false, nudged = 0;
   pvTimers.watch = setInterval(() => {                       // مراقبة التجمّد
     if(!pv || pv.cur!==it || !pv.started || pv.recovering) return;
-    if(v.paused){ lastT = v.currentTime; still = 0; return; }
+    if(v.paused){ lastT = v.currentTime; still = 0; if(told) pvLoad(false); return; }
     const ahead = bufAhead(v);
     if(Math.abs(v.currentTime-lastT) >= (nudged ? 0.6 : 0.01)){
       lastT = v.currentTime; still = 0; nudged = 0; pv.played++; pv.runOk = (pv.runOk||0)+1;
       if(pv.runOk === 10 && live){ if(canHop(it)) myGood(); else if(!it.my) autoFind(it); }
       if(pv.runOk >= 20){ pv.tries = 0; pv.badAt = 0; if(pv.runOk % 300 === 0) pv.decErr = 0; }
-      if(told){ told = false; pvMsg('يعمل: '+(it.name||'')); }
+      if(told){ told = false; pvLoad(false); pvMsg('يعمل: '+(it.name||'')); }
       if(live && pv.mode!=='hls'){                          // مخزون صغير: إبطاء غير ملحوظ حتى يتكوّن مخزون يغطي أي انقطاع
         const top = pv.hadStall ? 8 : 3, want = v.playbackRate < 1 ? (ahead > top ? 1 : 0.96) : (ahead < top*0.55 ? 0.96 : 1);
         if(Math.abs(v.playbackRate-want) > 0.001) v.playbackRate = want;
@@ -6133,7 +6146,7 @@ async function startAttempt(it){
     }
     still++; pv.runOk = 0; if(still > 1) pv.hadStall = true;
     if((pv.mode==='mpegts' || /^transcode/.test(pv.mode) || pv.mode==='hls') && (ahead > 0.6 || v.buffered.length > 1) && still % 3 === 0 && nudged < 4){ nudged++; nudge(v); lastT = v.currentTime; }
-    if(still === 3 && ahead < 0.6){ told = true; pvMsg('⏳ السيرفر توقف عن الإرسال — جاري إعادة الوصل تلقائياً...'); }
+    if(still === 3 && ahead < 0.6){ told = true; pvLoad(true); pvMsg('⏳ السيرفر توقف عن الإرسال — جاري إعادة الوصل تلقائياً...'); }
     const lim = canHop(it) && myOthers() ? 9 : ahead > 1 ? 16 : pv.mode==='vod-direct' ? (v.seeking ? 15 : 8) : pv.mode==='hls' ? 40 : live ? 45 : 65;
     if(still >= lim){ still = 0; onFail(it, 'stall'); }
   }, 1000);
@@ -6156,7 +6169,7 @@ async function startAttempt(it){
       pv.mode='vod-direct'; v.src = directUrl(it); try{ await v.play(); }catch(e){}
     }
     else { pv.mode='direct'; v.src = url; try{ await v.play(); }catch(e){} }
-  }catch(e){ if(pv && pv.cur===it){ if(pv.played) onFail(it, 'lib'); else pvMsg((e.message||'تعذّر التشغيل')+' — جرّب «فتح خارجياً».'); } }
+  }catch(e){ if(pv && pv.cur===it){ if(pv.played) onFail(it, 'lib'); else { pvLoad(false); pvMsg((e.message||'تعذّر التشغيل')+' — جرّب «فتح خارجياً».'); } } }
 }
 async function playTs(v, url, live, it){
   await ensureMpegts();
@@ -6215,11 +6228,11 @@ async function playTranscode(it, url){
 }
 async function onDecodeFail(it, att, url){
   if(pv && pv.cur===it && canHop(it) && !pv.txTried && mySwitch('decode')) return;
-  if(!pv || pv.cur!==it || pv.txTried) { if(pv && pv.cur===it) pvMsg('الترميز غير مدعوم داخل الأداة — استخدم «فتح خارجياً».'); return; }
-  if(!CAPS.ffmpeg){ pvMsg('الترميز غير مدعوم (HEVC/AC3...). ثبّت ffmpeg لتفعيل التحويل اللحظي، أو استخدم «فتح خارجياً».'); return; }
+  if(!pv || pv.cur!==it || pv.txTried) { if(pv && pv.cur===it){ pvLoad(false); pvMsg('الترميز غير مدعوم داخل الأداة — استخدم «فتح خارجياً».'); } return; }
+  if(!CAPS.ffmpeg){ pvLoad(false); pvMsg('الترميز غير مدعوم (HEVC/AC3...). ثبّت ffmpeg لتفعيل التحويل اللحظي، أو استخدم «فتح خارجياً».'); return; }
   if(!isLiveItem(it)) pv.resumeAt = $('#pvVideo').currentTime || pv.resumeAt;
   pv.txTried = true; pv.forceTx = true; pvStop(); pvMsg('صيغة غير مدعومة — جاري التحويل عبر ffmpeg...');
-  pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, 1200);
+  pvTimers.re = pvWait(() => { if(pv && pv.cur===it) startAttempt(it); }, 1200);
 }
 // انقطع ما كان يعمل: استمر في المحاولة، والفيلم يكمل من الدقيقة نفسها
 function recoverPlay(it, why){
@@ -6234,7 +6247,7 @@ function recoverPlay(it, why){
   try{ api('/api/log', {op:'add', msg:`انقطاع [${live?'بث':'فيلم'}] «${it.name||''}» — ${why}، الوضع: ${pv.mode}، محاولة ${pv.tries}`}); }catch(e){}
   pvStop();
   pvMsg(live ? `انقطع البث من السيرفر — إعادة الاتصال تلقائياً (محاولة ${pv.tries})...` : `انقطع الفيلم — استكمال من نفس الدقيقة (محاولة ${pv.tries})...`);
-  pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, w);
+  pvTimers.re = pvWait(() => { if(pv && pv.cur===it) startAttempt(it); }, w);
   return true;
 }
 async function onFail(it, why){
@@ -6243,18 +6256,18 @@ async function onFail(it, why){
   if(canHop(it) && mySwitch(why)) return;
   const live = isLiveItem(it), atts = attemptsOf(it);
   if(pv.played >= 3 && recoverPlay(it, why)) return;
-  const again = (ms) => { pvStop(); pvTimers.re = setTimeout(() => { if(pv && pv.cur===it) startAttempt(it); }, ms); };
+  const again = (ms) => { pvStop(); pvTimers.re = pvWait(() => { if(pv && pv.cur===it) startAttempt(it); }, ms); };
   if(pv.mode==='vod-direct' && !pv.started){ pv.noDirect = true; pvMsg('جاري التشغيل عبر الوسيط المحلي...'); return again(300); }
   if(!pv.started && pv.att+1 < atts.length){ pv.att++; pvMsg('جاري تجربة صيغة بديلة...'); return again(1200); }   // انتظر تحرير الاتصال ثم جرّب الصيغة التالية
   if(live && pv.tries < 3 && (pv.started || why==='stall' || why==='ended')){          // إعادة اتصال تلقائية
     pv.tries++; const w = [1500,3000,6000][pv.tries-1]; pvStop(); pvMsg(`انقطع البث — إعادة الاتصال (${pv.tries}/3)...`);
-    pvTimers.re = setTimeout(() => { if(pv && pv.cur===it){ pv.att = 0; startAttempt(it); } }, w); return;
+    pvTimers.re = pvWait(() => { if(pv && pv.cur===it){ pv.att = 0; startAttempt(it); } }, w); return;
   }
   pvStop(); keepAwake(false);
   await new Promise(res => setTimeout(res, 1200));          // لا تفحص قبل أن يغلق السيرفر الاتصال السابق
   if(!pv || pv.cur!==it) return;
   if(!live && pv.type==='xtream' && !it._resolved){          // فيلم/حلقة: ابحث عن الامتداد الحقيقي للملف
-    it._resolved = true;
+    it._resolved = true; pvLoad(true);
     pvMsg('السيرفر رفض الملف — جاري البحث عن الصيغة الصحيحة للملف...');
     try{
       const rr = await api('/api/vod_resolve', {host:hostOf(pv.r), username:pv.r.username, password:pv.r.password, vod_id:it.id, ext:it.ext||'', kind:kindOf(it), proxy:proxyOf(pv.r), ua:pv.r.ua||''});
@@ -6264,9 +6277,10 @@ async function onFail(it, why){
         it.ext = rr.ext; pv.att = 0; pv.started = false; pv.noDirect = false; pv.txTried = false; pv.forceTx = false;
         pvMsg('وُجدت الصيغة الصحيحة (' + rr.ext + ') — جاري التشغيل...'); return startAttempt(it);
       }
-      if(!rr.ext){ pvMsg('السيرفر يرفض هذا الملف بكل الصيغ (' + (rr.tried||[]).map(t => t.ext+': '+t.status).slice(0,4).join('، ') + ') — الملف معطّل على السيرفر أو غير مسموح لحسابك.'); return; }
+      if(!rr.ext){ pvLoad(false); pvMsg('السيرفر يرفض هذا الملف بكل الصيغ (' + (rr.tried||[]).map(t => t.ext+': '+t.status).slice(0,4).join('، ') + ') — الملف معطّل على السيرفر أو غير مسموح لحسابك.'); return; }
     }catch(e){}
   }
+  pvLoad(false);
   const url = surl(it, atts[0].ext); let d = null;
   try{ const r = await fetch(url+'&probe=1'); d = await r.json(); }catch(e){}
   if(!pv || pv.cur!==it) return;
@@ -7094,9 +7108,9 @@ async function playMy(id, sid){
   m.tried.add(srcId(s.x)); m.x = s.x;
   const me = pv, tok = m.tok = {};
   if(m.auto && s.x.k===favKey(pv.r)) return playItem(m.it);          // عاد الدور على السيرفر الأصلي
-  pvStop(); if(!m.auto) pv.cur = null;
+  pvStop(); if(!m.auto) pv.cur = null; pvLoad(true);
   pvMsg(`جاري التشغيل من ${nameOf(s.r)}...`);
-  let reg; try{ reg = await regSrv(s.r); }catch(e){ return pvMsg('تعذر تجهيز السيرفر.'); }
+  let reg; try{ reg = await regSrv(s.r); }catch(e){ if(pv===me) pvLoad(false); return pvMsg('تعذر تجهيز السيرفر.'); }
   if(pv!==me || pv.my!==m || m.tok!==tok) return;
   if(m.auto) return playItem({id:s.x.id, name:m.it.name, kind:'live', ext:s.x.ext||'', cmd:s.x.cmd, ou:s.x.ou, icon:m.it.icon||'', base:m.it, px:{r:s.r, type:s.r.type||'xtream', sid:reg}});
   pv.r = s.r; pv.type = s.r.type||'xtream'; pv.sid = reg;
@@ -7114,14 +7128,14 @@ function mySwitch(why){
     if(++m.rounds > 60){ pvStop(); pvMsg('لا يعمل أي مصدر لهذه القناة الآن — جرّبها لاحقاً.'); return true; }
     m.tried.clear();                                          // جُرّبت كلها: أعد الدورة بعد مهلة متزايدة
     pv.recovering = true; pvStop(); const w = Math.min(30, 3*m.rounds); pvMsg(`لا يعمل أي مصدر حالياً — إعادة المحاولة بعد ${w} ث...`);
-    pvTimers.re = setTimeout(() => { if(pv && pv.my===m) playMy(m.c.id); }, w*1000); return true;
+    pvTimers.re = pvWait(() => { if(pv && pv.my===m) playMy(m.c.id); }, w*1000); return true;
   }
   pv.recovering = true; pvStop();
   const nx = mySources(m.c).find(s => !m.tried.has(srcId(s.x)));
   toast(`🔀 انقطعت من ${from ? nameOf(rowOfKey(from.k)||{host:''}) : ''} — الانتقال إلى ${nameOf(nx.r)}`, m.auto ? '↩ السيرفر الأصلي' : null, m.auto ? () => { if(pv && pv.my===m){ pv.my = null; playItem(m.it); } } : null, m.auto ? 7000 : 4000);
   pvMsg(`انتقال تلقائي إلى ${nameOf(nx.r)}...`);
   try{ api('/api/log', {op:'add', msg:`${m.auto ? 'القناة' : 'قنواتي'} «${m.c.name}»: انتقال تلقائي — ${why}`}); }catch(e){}
-  pvTimers.re = setTimeout(() => { if(pv && pv.my===m) playMy(m.c.id); }, 200);
+  pvTimers.re = pvWait(() => { if(pv && pv.my===m) playMy(m.c.id); }, 200);
   return true;
 }
 function myGood(){                                            // المصدر يعمل فعلاً: تذكّره، وافتح المجال للبقية من جديد
