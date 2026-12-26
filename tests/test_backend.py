@@ -977,3 +977,35 @@ class TestVodResolve(Base):
             self.assertEqual(r['tried'][0]['ext'], 'mkv')        # الامتداد من get_vod_info يُجرَّب أولاً
         finally:
             srv.shutdown()
+
+
+class SingleInstance(unittest.TestCase):
+    """برنامج آخر على منفذنا يرد {"ok":true} لا يُحسب نسخة مفتوحة منا؛ ونسختنا تُعرف."""
+    def _run(self, handler):
+        opened = []
+        srv = ic.ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        old = ic.PORTS, ic._find_chromium, ic.webbrowser.open
+        ic.PORTS, ic._find_chromium, ic.webbrowser.open = [srv.server_address[1]], lambda: None, opened.append
+        try:
+            return ic._focus_existing(), opened
+        finally:
+            ic.PORTS, ic._find_chromium, ic.webbrowser.open = old
+            srv.shutdown()
+
+    def test_foreign_app_ignored(self):
+        from http.server import BaseHTTPRequestHandler
+
+        class Other(BaseHTTPRequestHandler):
+            def do_POST(s):
+                s.rfile.read(int(s.headers.get('Content-Length') or 0))
+                s.send_response(200); s.send_header('Content-Length', '11'); s.end_headers(); s.wfile.write(b'{"ok":true}')
+
+            def log_message(s, *a):
+                pass
+        self.assertEqual(self._run(Other), (False, []))
+
+    def test_own_app_found(self):
+        ok, opened = self._run(ic.Handler)
+        self.assertTrue(ok)
+        self.assertEqual(len(opened), 1)
