@@ -33,9 +33,11 @@ def run(name,cmd):
     time.sleep(1); shot(name)
     for n in ('chrome.exe','msedge.exe','Mo IPTV Checker.exe'): subprocess.run(['taskkill','/F','/T','/IM',n],capture_output=True)
     p.kill(); time.sleep(3)
-for b,path in br.items():
-    if not os.path.exists(path): print('ICON missing',b); continue
-    for v,f in (('old','old_checker'),('new','iptv_checker')):
-        code=f"import sys;sys.path.insert(0,'.');import {f} as m;m._find_chromium=lambda:{path!r};sys.argv=['x','--new-instance'];m.main()"
-        run(f'{b}-{v}',[sys.executable,'-c',code])
+import textwrap
+for sc in ('1','1.25','1.5'):
+    for b,path in br.items():
+        for v,f in (('old','old_checker'),('new','iptv_checker')):
+            if v=='old' and (b=='edge' or sc=='1.5'): continue
+            code=f"import sys,subprocess as q;sys.path.insert(0,'.');import {f} as m;o=q.Popen;q.Popen=lambda a,**k:o(a+['--force-device-scale-factor={sc}'] if 'app=' in str(a) else a,**k);m._find_chromium=lambda:{path!r};sys.argv=['x','--new-instance'];m.main()"
+            run(f'{b}-{sc}-{v}',[sys.executable,'-c',code])
 run('exe-new',[os.path.abspath('dist/Mo IPTV Checker.exe'),'--new-instance'])
