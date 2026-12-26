@@ -38,7 +38,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.4"
+VERSION = "8.5"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -4043,7 +4043,13 @@ HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Mo IPTV Checker</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E %3Cdefs%3E %3ClinearGradient id=%22bg%22 x1=%220%22 y1=%220%22 x2=%221%22 y2=%221%22%3E%3Cstop offset=%220%22 stop-color=%22%2316202b%22/%3E%3Cstop offset=%221%22 stop-color=%22%230a0f14%22/%3E%3C/linearGradient%3E %3ClinearGradient id=%22scr%22 x1=%220%22 y1=%220%22 x2=%221%22 y2=%221%22%3E%3Cstop offset=%220%22 stop-color=%22%233b82f6%22/%3E%3Cstop offset=%221%22 stop-color=%22%231d4ed8%22/%3E%3C/linearGradient%3E %3ClinearGradient id=%22ok%22 x1=%220%22 y1=%220%22 x2=%220%22 y2=%221%22%3E%3Cstop offset=%220%22 stop-color=%22%234ade80%22/%3E%3Cstop offset=%221%22 stop-color=%22%2316a34a%22/%3E%3C/linearGradient%3E %3C/defs%3E %3Crect width=%2264%22 height=%2264%22 rx=%2214%22 fill=%22url(%23bg)%22/%3E %3Cpath d=%22M24 10.5l8 6.5 8-6.5%22 fill=%22none%22 stroke=%22%2393c5fd%22 stroke-width=%222.6%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/%3E %3Crect x=%228%22 y=%2217%22 width=%2248%22 height=%2232%22 rx=%226%22 fill=%22url(%23scr)%22/%3E %3Crect x=%2211.5%22 y=%2220.5%22 width=%2241%22 height=%2225%22 rx=%223.5%22 fill=%22%230b1220%22/%3E %3Cpath d=%22M14.5 40.5V26.5l6.3 8.2 6.3-8.2v14%22 fill=%22none%22 stroke=%22%23e6edf3%22 stroke-width=%223.6%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/%3E %3Ccircle cx=%2234.6%22 cy=%2234.6%22 r=%225%22 fill=%22none%22 stroke=%22%2360a5fa%22 stroke-width=%223.6%22/%3E %3Crect x=%2225%22 y=%2251.5%22 width=%2214%22 height=%223%22 rx=%221.5%22 fill=%22%233b82f6%22/%3E %3Ccircle cx=%2248%22 cy=%2245%22 r=%2211%22 fill=%22%230a0f14%22/%3E %3Ccircle cx=%2248%22 cy=%2245%22 r=%229%22 fill=%22url(%23ok)%22/%3E %3Cpath d=%22M43.6 45.2l3.1 3.1 5.8-6.3%22 fill=%22none%22 stroke=%22%23fff%22 stroke-width=%222.8%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/%3E %3C/svg%3E">
+<link rel="icon" type="image/png" sizes="16x16" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAB2klEQVR42qWTQUhUQRjHfzPv7Xvploqx7lK4mSUbekgks6KDiyBkIBFJZJcosk4RJNVegk5dDBXqEAQRuR2CiIoOSbnRSYLaliVMOtgmRu1eMipx3+5Mh5eP9hL1+p+G/3z8vv/MfCNqBhbrLakvCegFmvg7vdcwWVQiYdqSy8AR/k1NAoZsiSU1Ko5PaVRcCi0ifgFCi4hEYI+dqKKn3azYXLtGMH6yivZm4w8EbBkNSQbjFslzQfo6AwDUBQX3LqzmULdF/86AF3hj7Udi9TmEUB7DNKS7kAKun67m2OgPzg6sYkuj9PzmugVu910kWvsJUyrmvzZw9HGCTL4F+Xsi04Cbw9W0baiwOb99gkgwz6m7+5h6t5nGmjyJrltug5Wiuc+KyVclAL4twcRU0QPsWp/FKRvMFMIMJg9z40Un28KzbtOVIqXg+Nh3hvbYPHntsLst4AGyhU10hbPEQnmGu5/RG5slU2hxE5R/3UdZwVIRxu8v8yanKCvt+VfT+7ECipH+h+xtnUEguJI+4Cb4UFDcee4w/bZUce6n6RKPWh0eTDtkFrayI3mNnuhLDKFIzXcwt7jOfcnQwS+a/5DU6Jz/UdY5KZAp36OMTJnLijOWpOjvO5P4CY55mPuV0NZSAAAAAElFTkSuQmCC">
+<link rel="icon" type="image/png" sizes="20x20" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAACbElEQVR42q2UXUgTYBSGn/O5OZyb829mTEXN1MCGddEPGCmUpEQJIQsvikL0rpuQoPAihLoOIii6MpyFhRQRBJFkFhlCF2qgUkkYa2pr6iY6m18X083lRX97b9/zPd97OIcjALYmf4YxzHW0rhGRrfyFtNYehOehVXVuvsfmE3vjfJVWYbcg+fyHtNaftVaNBiTc/L8wABEpQHSL0kI1iZKmSomW3ETxBAoVgqksT9Fab2JLhmwq2u5QtNSZyLLKnxBNBoCOUylUOw2crU2mrj2Ab0EDUOpQPOmwkmaGfLvQ3rn0W6YBiP5elKtwX0il4XIAq1m4d9FCmjlSmGFRkRrbF64cuEVlzgQA77yltL9q5oM/LwbcqN0lSfRcsmBLFRxZ8W3mmH08bTxPuinAYigZc3KIQ4VD7HeMsK/rJt5gFioynHjtLU+iPF/9MkBoKHlJuinAJ18mJ+808Wy8BIBU4xLHtw0ARIDrOdx9IUYmw1HI47crvH4fXp8gBWleAJZWDAx/dXC6u4kz3S7Y4MUlDC6B62qQoYkwd1+s0HptkfCqjiacW7ZEP0tCU1U8SVtNH2zwDABqLaIomJnT1LcHog/VWudKoH/KSdseN4WZPm6cuE9t+Xi0rn/KGUs4PRdJMe1f3bQGM/6YN+ip4PbwUVKMP+JgnaNHGPRURELZXX5dlqc4uNPIg4EQ3xbiR1SUqzi8y8jDNyG83yNeRfZH0kxBAOaXUxmZLY7ttt3l1yRQSmvGEnYbNGNKhN6EHQehV7KPaSsp/tEEHNgp0ek71OwjWQitqkqN7tJae/4B5NHgXjGIc6ZHAj8B15rczBQ6gpEAAAAASUVORK5CYII=">
+<link rel="icon" type="image/png" sizes="24x24" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAADBklEQVR42rWVW2hUVxSGv70nEz1mZMzESWjSQRuDBq0oqKgYKLR9UBHzICEvgQrSPCgFFQNRmngJKqKIASlU6oNS0kZL6UVUWtv0QSGBSjUqRmsc8YImcTIzOhfndpYPk8zM0fgQmflfzjlrr/3/a6299jqKMbgbg2tEZC8wRylcvAdEGAUGlVK7R7qdFwAUDWJzq2CHQKtSKPIAEUQUB3zdzjblbvAvFqX6lKKYfEKIiehFRWjVpsgzebo2U1BmuwZWUTDIKg1UFIpeoWbp8Y+aSk25891nXFWm2FBnx6YnJ1IEULegiJ/bSgDY+m2Urp64xanWozm/bzoOA2o9Mfb/8GpyAvM+zIZ1tNlgOGBy6b8kAJVlirO7HDiM9Pp8j81CsLLyBovK7xFP2rk+UsPVodq3BXKhFZzcVsK63SG8z1Kc3eWgojRbOjX26pwSovPTY6yt7rXsP3VzNXuubCKcNLICIlYRoxh+aXcQCAket3rzEgHQsqyLtdW9RBN2Igk7ZdMiAHzx8UX+93s40V+fDjg3KoBILP2cbpAhH7dlxso0P5sWngPgt5vz+eT4Fr7rW54R37n8e6baYlmBXLSdjvJ0NJuSKdDcGbb4LK0YwKbNTMm8oy62/7qeFZ1b8UcMSoqjLJjpnVhgyG/SsD9EMCyEY/DVNxH+vp60+AxHSnNHAiB8VDpK05J/MezpDnz0onziQwa4+8Tks9YQ4VeC76VQZG0cBnyzCMfTkbodIdbUDnBk/e/Mdvkz5MNR18QZ6DHLwxET30sZu5FYuiicNDjY1wRAXbWXnzaezpADfH35yywfwJ3HZsbQ7029lVEiBY+fp8VuP0qvn+ivp+WfzSQlW4Rw3KD5jxYueFdmA3I3BgRgbpUmEBKGgzLhjSyZCtUf2Lj1IIWZ41JsizPP9ZB4ys79QCUJ026dR+MChYIGhgrIP6QRrhXud8A1bWoOC5j558YU5JD2/TjjL0Q68h+9dDw/U9qTaXFnY2COXdih4HMUNe9JOyjCnwnFkWD3jEGA19UcFsc82Yq7AAAAAElFTkSuQmCC">
+<link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAADrklEQVR42uWXa0xcRRzFf3PvLrDcXRYIC8Xa0IdNGmwrjYSQCgk+EqmvpMiK2mqTJlYj0dBojWmwsUkbY3w0lpZEQ0019VGX2tBqYvmkgrWgWTEWiQ1Uk5ZYWHZZZFnoLveOH5THvlpIW9bE82nu3Jk5Z878//MQzILVOeqwCP0FCSUIigRkcR0gYRjJTwJ+GJfqWwGXzTP1T0wVsp3+alXQiMDBjYTEo0ue9bkym6cF5NSMPCqQn7CAkIjHho7aPxU5VWP5mMPd18vuOQuQ+EJSrFSkObxlockBhCDbrMhtikCWkiQIKFIEImkCQJYqQF7yHBAFCklGhIAt96TQVJdO2a2mK3bS0uDISxptb9q4o9B0bS44avwSYN0KlVN7rQAYEp58Y4xW92RMhxQTNNdbKV2lAuDu1amsD1y7A0scM2YoApq2a6xboUanDk112jQ5QEa6iBnUpExSnNfDtrUtbFj2PZmpowkFJPQvzQyf7dSorA/Q96cBwNtPWagsvrLl5Td3ceDufeRbvdN1uqGw3+3k9c7HMaQa3wEpYweza4Lju6w47IK6jalsuislIXGqGmJP2Xs0P1QfQQ6gKgbbi49youplCjIuJQ7CeFiUJeh+N4OdNWmJtlQAltv72VTYihAwETZxoH09f02kRrQtWdRDxRL33AT8MWDErdcN6PfKiLgA2LrmSzTzBAADo1YOfldGRWMt73eWRPTfUfLx3ATcvytAz4VYEU/vD3KsPRRTv9rxe1Qg6pzz5LLjiwdZ3/AcbeeXApCb7ifX4ru6gMC4pHpPgItDM7Pd/dEEJ86E55Vm4UmFsK4wNGadXxYYEjwjkg2vjLJ7s4ULHoODJy8nJDrrWcbteb9Nf08aCjdl+HmkqIsXK74m0/LP8gwGMxkcz44VIKLSWf3Xm4FhyTMNwavO9EjPvWwubEVVDLK1IHfe0sfz5W2syvVEtPvg7H3zy4K54ufBlRz65QEAbKkhGh/+PIa8d3gx77ir4wu45JsJuJExyXgoMdmA34hbfvX0Vvb9WINuxM7r24u3UdWyl5CeEj8GOs/pNH0VYmmewsmOcNyNaQotp8OsLlCxa4JDp0Kz1t3Eax1PcLy3nDU558nXvIxc1ujzL6a9f+3sO3DsYfSfOI7/nwIkdCTtRijlNwqSriTeCc8ohq42IGUwCdMP6lL9UPEds3UbktqF5jcktT6X7VcFwOvKOqwbOJF4FuBR6NENnF5X1mGid4Yb/DzvEtAZ/Tz/G44FVd33FMtfAAAAAElFTkSuQmCC">
+<link rel="icon" type="image/png" sizes="40x40" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAYAAACM/rhtAAAEsElEQVR42s2Ye2xTVRzHP+euLXt0bWGMhzBgPERhU0DFijhHREiIgIA81JCoMboICCHgNBDQSCRGhMSATNSEiHOQBpgkhhCSPcTHFkWKvB1si4Bs3Ua7R9etXe/xj0Kha9etyrL7/e/c37m/+7m/3/mdlyCCUpc0Z0nUGQL5hITHhcBCL0hKXALKpRC/CFUU1dlMP3XuI+5uDFjYOlzRt+8WiOfoA0lJoV8aVjttiX+HAmZLXcqgxrWKkJtAJNGnkm4p2VxvsXzGHuETAOaFrtEGvfyz7+HuQHp94qHGQ5ZKBaQw6OU+7cABiCSDTn4DUoiBy5zZQopiNCgp5AwFlWw0KimFVREIq1YBBdKqIJikXUBhVYDBaFeDFTSuiIAPpCkkGGJIhYBF0/VMm6C754BhHos+TiZjpEK7Dz741sNXx7zRHcTB/veSyMoIuNq8r43dP7T3TgQfHRdHxsjAo356+OjVBOZZ9VEd7FqRGIQDWDW/X+9FcJAlPOOfr0zE4Wqh7KI/zLbp5XgWTAv9gZRk0eXH0s3XyRxYyfDkOi45R3DGMRqHZ0BsKe4sgw7yc43M3tDM5X/U4PPlzxhYObdn0RpjucbOmTt4ZPClMNvhiizWl7xFk9fY8yLprOQEOLjRSKo5EJ05j+n55PWEnqwF5Ew6TPHStyPCASwY9yMnXlzBrFHl3QNK2fWnhg4Q2DYYeSpDx57ViSiiK6Q7GmWuIXdqPvG6QKG1eiOP56HGBj6c/iV6xfffInhbE0YoHNyYhEEXddN5a+pR2TlzO0n6tqDt05Js3rQtigiafutnYgI8U+XHXumPCr33uDdsTgSYmFLN1CEXQmx/XB9GwakpZG5bz66fnwzz9UrG0dgAXW7Jsq1urtZFzv3+Uh9bCtoi2tKSayM+96sKtc0m3j82m8xt6zlRmR60mfq5MRlaYkvxzWbJC1tauNkcCll0uoM1ea1dvpeW7CDaAcjjM1DTZGRN4fMhfUaYHLGPwapalWVb3ThcAciz1X5e2+5GjVJURVenRCkgyRBTE+uySzi5dscd6A4D5xpGxTYP3pa90s+UlU1MHhuH/Yqfdl/0/ldcw3D74kOKxK8KTPEenh1/mW1zjzDIGJrO8w3pSKl0DSgERGt7O6C804oS9k6wmhXyz8/ijYePBG051l9Zl11C1piqiD/1xel5/2+aiVVby5ZT6bwv2J4z8WKXcEerrBRWPB0dsNaphhhrnLJbCHebxN0W+R13RwJrild168PZZiS3NKf7leTkZT9nqwMpbG2HA6Xebp13+CG/ONBPlbD3eOhWq+xGJml5h8izz+dcfTr1HjM+NY4bLSnYHWN5tzSH8V8XUOMeGHmvmbrUFRam8cMVqmvVbgvhbg3pL/B2EDYd3fMNK8Cla2rMjnoyHO7Zll/zZxJNAUoo1+zNApQrSOzaBZRlCmgXUKCUKX5pLgCqNchXXa+avlecNtGoIpZIiVdDY88nBYuxCY8C0HDA/BtC5mpo9L1Tv9/ye9gleupi5ySpiO8EPNhHkbsgVPlSna2/PeItf+BgIONTWxvXApMR8n4k4xAioZduKD0IKpDiL+BUXaJ5O3tFyBniX6u+sxqUm5yXAAAAAElFTkSuQmCC">
+<link rel="icon" type="image/png" sizes="48x48" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAFd0lEQVR42u1ae2xTZRT/fV/f3LVd92LiNtKhjg42wJkQESIvs2CGiRsViIlAwBgSNSIIBmYmMqKIiW80wtRFyRgDo0ZhgBDcQgIqj+iADTZgg+G2ruvK2m59Hv9AOrr2bt0E3FV+f7XnnO/c8/vOuefcr70MIkg02yaC8TyApoLhfgDpuLO4AMJ5MFQjQD9aKgynIhmxvoK4fFcKV3g2M2ABhhGIUAauWNW+Q7gqSiDO3JXJmW8fYywFwxAEuuwFm2Evj20II5Bg7swBo4OMMT2GMwhtAcbyrOX6XwGAAwDMpAHHZ8M++OtbnsSIPoGZNEECicxexIAHIREwhpxEZi8CAGYwu9Lk3NMI6aEHAbmRy7g7H9KEmrh3AWfEciVKAIxYLidGJqkSIEYmzoglSzgDyRwMKkiWAVQcEsd/k0C2UYYNz6ix7aURmDZePminSx5TonarDmWvChiddHv3iCXO76S+wup3tMhI6b3wC1tcKK/yRuVw0WwlNi/TBL83/BnAwyu67lwGRsWzkOAB4P3lIzA9e+BM5ObI8fZSTYhszD0c8Vp22wiERSWowy/GGfDFSgFzixyoueSP6GjSGBlKVghgEWLVqACIJCFObcfY+CY8YGiCnPtxriMN52wpaHEmDI0AUWRDQQXsXCtgTqEDjW2BEN19ozjK1wpQiiQpEMGnWubGpke3YKHpYMQ1BxtzsPzAKnS6tYMrIdZPthN0DDvXCTDE9Bol6hm+eS0GsYL4Qt5HZdQ3o3LeStHgAWDW6OM4NP9FmOIu3to2ahzJsWudAJUCENTArsIYJBuir/ERim7smFuEzIRLA9qmaC3YM+8VjBSs0RMQK6GbkWWUoXSVgO2rY2BKHXgP/DdV3PopJTDqW0L0LdfEy0RQ9OC9GR/c+kE2c4IcUzJlg1ozI/U4Fo2vDJHtPTsWD737Mtb8kNdvOS0at2foBLbt8+Bcc2BAu98v+vH1IQ/E7qvFWXvDdJ3dGnj8Mnx+bDLiC4tRcnRy5Pkyfu/QCXS5CAXFDrTYxOvrSjvBvNEJl1v8Jk7Vtoqu7/Yp4PbLUVg5B5mb1qCqIR1EvfdWmrbtn5VQq41g3uiAsydcZ3MQnnzDAZuD+m2jYkGEbJZbjaZOA+Z9uQQuryIo16mc0CkdQ2ujN0R1VwJY8KYDHl+vzukGCoqdYbMhUgZ+a80Y+Jwo90Kn6sHHBbugUfQ+vtTb7sU1T8zQBtnNomN1fix8y4mV+WqcuuDDh9+5Ye3qv3XdyECNJR0z006I/uCjkfvw/NRqFOXuD9PWtKdHN4n7y0DwYa/Gh+oaR/QPXH87qLEaw3QquQ8MhDzTGXxqrkCspieij6gJ3E7suzgZtdY0jI1vCsrys/9ARpIF45JbRNe1uWJRVjv73z/QdPvUeHb/Gri8oafY/oIPEMNz+1fD4jJER8DZE17PkWRicEWwdXT3fq7rGI2iI0uj9vfRiQIcac6OfhJftRJqL4d2lAMnvVFf8Kc+tsfr/eh0hpIqPf04TCXb8X39I6J+jjRnIeerEhQfXTz4E1mWUYanpimQbOA4cNKLnVXeQZXKwulKzJooR5MlgIoqD85eFm+xcWo7MuKakBF3/Txw3paKuo7UqM8DEQnc/VXiLoH/GYFWqQZPoEZOoKMSTsApDuCwhAkc5uSTVUq2hHyySm7drasFUan0oqdS625d7fUuRLyYCD7pxA6fh7ENwTZqqdDXB/yyiSBYJdB6rAGSTbjxb31wDnTs1p72c+UkIvwyfHeefvZz5aSOCu0Z0Zc9MJ3kCUn2ZQxYD4ak4fN6AV63tuq34jDz9fu2ShBm0iTC/gQxepoxlglgzB0Ou4GIzgC8rJ1036KCdUcy+gsVafP+0LZWOgAAAABJRU5ErkJggg==">
+<link rel="icon" type="image/png" sizes="64x64" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAHBUlEQVR42u2be3DVxRXHP/t75Cb35kneBdrcRAw4BiOPkg4ybRyUTGvSSIq0YEcrMtZ26IyCmgRGtFOgMlCnoSOMCDITH6SRx0CtMiAyTOsUisgrBGgCOJGGQB4379zXb/tHxtj03uQ+YmySm/PX7+7ePbvnu7vnfPfs7yfwQ+KL2qYqmlwgMeYLSEOKJARJjCSR3ELIW1JyTaAckUJ82FgRfcVXMzFYZcxCW7qusV0I7mcUipQcdbpY3ro39mpgAORLc0KErVggnkdgYjSLxC6FWN/YFv0KHwi7TwBiltjidJfcJ4T4PmNIJPIvDkN5rK0ypnlAAOIWt9+tStf7QohvMwZFIj93u/SClj2R574sU/pqH5fhmnS/PlaN751t8R1Ndb7GD6TmAUBCl60YwfcY6yLE3IQk25p+W2DCwq5JquaoGfUOLwDH6FbCpjTvNtcpAIpu/1PIGN877SZF2rcAiNiftqTpUlwjBMUppFXRDJFHiIpmiDxFQGGoAoCQeQqCbEJXshUksSG7ABDhSkh5f89wGKsQyiIwhTYA/c4C4wCMAzCgpMQJsqwqihh6h6oC+XN0nngwjOQ48f93A4mLbXKgyogw2LXKQu703tNjY5ukdFc3+z9xBtVZtFmwu8TCrCkqAA4XPFXWxfsnnSNzBTyZZ+ozHiAhWrBthZkHZmgBd6Sr8PYLXxkPEKbBxmURI3cLWFM8qxUBO5+xkJ2uBtTR1hVm5mR6tkmMESTFipEJgKZ6H5hJh90lFtKS/fOhG34RQUGOPmC9SRcB5DMM7oir4464OoQwhn4gCrbhhCjBn0stLFjdQUvHgG6EX+ebWLYgbEiDzIj9guXTDzI9sYa74q9j1nuTu11OE1WNVs43ZrD9XD61tknfHAAAackK7622kP9SB112z/qCHJ0Xl4QPias+fc9+SnLKCdccHrVm3c7s1EvMTr3EkmmHWX/i52w7U+jruuPr5QFZVpXy5yweIXJOpsq2FWZEkNt7cnQD+wpLefm+HV6N/18J1xz8du4O9hWWMjm64ZslQvPu1tjyK3Pf76mTFd4tjkRTCTJvabD1gU3MnXg+4LZzJ57ntfmb/fYPyuBXS9LvjhfN03l+UTjJcYL31kQSOYTotjzrIN9NqQ66/ZzUiyzPOjh0AESA63dVkYljG6NIigk+rKXF1FOSU+5R3u3UyN60krdPz8CfeSnJKSctpn54tsBf/zkwc4uP8m58S4fkxCW3T92PTjuERe/xKG/tjqCmKZGnKh9h5qvPcrw2fVA9Fr2HR6cdGh4A1pb3cPCE//S1yw6L1nVyrcH3vpyVctnXjS9Xbifw0I4nWfjm41xtmhC0rqB9gNuQ/LKsi9M1vmfUbcATf+jk3DW3X87v3uTLfu1ctyH4uHYK2ZtXsfJAAS3dnk4nO+mKT2cYlA8QQuB0w+INnVz+YvAOVm7v5uhZl5+E5wYRfoS8r8ag4jYU3jw5mykbSqk8e48HT8iIvTF8YbC1U/KTdR3cavW+UjbvsfPOxw6GWxQh0YSBEgQ1HjIPaGiRLPqdJx2uOO7klcqegHTV2ibS5TQNwAn7P0kp0VU3qmLw2OxTVBf/nqLp/XlDtyuMWtvE4aPCX0p1nUHuC+385sfhTJ2kcvyCk1f32YN4pUWhujmNmV78gOj3ZKAqkJvxLzYVHCA9vtmrvotNVqRUhh8AgH83SYp3dg9Zz4XbVq8A9A1YMchIaOSPhfuZl37Vp65hPQwNh+yq+iE/m3aEMLW/44zQnaREtfFy3ocsufe0zzOGw62x8/yPRl9StKoxnY0nl3qUx0T0UFO6nqUzTvt1wNp4cinVzdbRmRXe8lkRJ+rvCrr9qZuZbPmsaOhRwOX2Ht6cLhnUwPzVJ6XCio+eodMZeC7BZo/k6cPP+XR+fgFw3Qt17bTDzZbgAAhE3/XWVKyvV/Li35fR4/KdUepxhbH2b8u48413+bwt5evhAW8dddDU3n9wZft7gl6agesTbDvzMLkVZXzakDngvz5tyCS3ooytZx8OKBvk814AICoCHpypkxij8MlFl1+cfrj0RYZ1Eh/ezoTwVoSA5p5omrqjaHdEMiwXI4xfjY0DMA7AOAAhAEBDCNvfoEiJLXTtlzcVgfxHCL8ldkYxJMdC1X5DckyRqukjKQk5MtRrs+mw0rzbXIeQBwi994QPNFWabygAbrQ1UuIOodl3Gy5tdR8PaKmIuiCQb4XQ/L/RvCeqqh8RskvlWZAXxr7jl1UOKUq9fjaXsLAzFd1xSiC+NUbtvyqd+n2Ney31Xqlw415LvcNQsqTk6Bg0/gOHyqz/Nn7Qb4cTHml5SQixdowYv+Z2Rey68Y+nAwWgbzUsbrtTSJknMeYLgXVEfz4P1wXKEcMlDjXtib7kq9l/AF55kEEKPKiKAAAAAElFTkSuQmCC">
 <script>window.__PROXY__=__PROXYJSON__;window.__TOKEN__="__TOKVAL__";</script>
 <style>
 :root{--bg:#0e1318;--card:#171e26;--line:#26313d;--text:#e6edf3;--mute:#8b98a5;--acc:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--off:#a855f7}
@@ -8595,6 +8601,89 @@ def _focus_existing():
     return False
 
 
+def _win_icons():
+    """ويندوز: نافذة كروم/إيدج تأخذ أيقونة الصفحة الصغيرة وتكبّرها فتظهر مشوشة في شريط المهام.
+    نضع عليها أيقونة البرنامج الأصلية بالمقاس الدقيق لكثافة الشاشة، ونعيدها إن بدّلها المتصفح."""
+    import ctypes
+    from ctypes import wintypes as w
+    u = ctypes.WinDLL('user32', use_last_error=True)
+    src = sys.executable if getattr(sys, 'frozen', False) else os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.ico')
+    if not os.path.isfile(src):
+        return
+    PROC = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    u.EnumWindows.argtypes = [PROC, w.LPARAM]
+    u.GetClassNameW.argtypes = u.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+    u.IsWindowVisible.argtypes = [w.HWND]
+    u.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, ctypes.c_size_t, ctypes.c_ssize_t, w.UINT, w.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    u.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    u.PrivateExtractIconsW.argtypes = [w.LPCWSTR, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(w.HICON),
+                                       ctypes.POINTER(w.UINT), w.UINT, w.UINT]
+    try:                                                  # حتى نعرف الكثافة الحقيقية لكل شاشة
+        u.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        pass
+    cache = {}
+
+    def icon(px):
+        if px not in cache:
+            h, i = w.HICON(), w.UINT()
+            n = u.PrivateExtractIconsW(src, 0, px, px, ctypes.byref(h), ctypes.byref(i), 1, 0)
+            cache[px] = h.value if n == 1 and h.value else None
+        return cache[px]
+
+    def size(hwnd, metric):
+        try:
+            return u.GetSystemMetricsForDpi(metric, u.GetDpiForWindow(w.HWND(hwnd)) or 96)
+        except Exception:                                 # ويندوز أقدم من 10
+            return u.GetSystemMetrics(metric)
+
+    def send(hwnd, msg, a, b):
+        res = ctypes.c_size_t()
+        ok = u.SendMessageTimeoutW(hwnd, msg, a, b, 2, 500, ctypes.byref(res))
+        return res.value if ok else None
+
+    def each(hwnd, _):
+        try:
+            b = ctypes.create_unicode_buffer(64)
+            u.GetWindowTextW(hwnd, b, 64)
+            if b.value != 'Mo IPTV Checker' or not u.IsWindowVisible(hwnd):
+                return True
+            u.GetClassNameW(hwnd, b, 64)
+            if not b.value.startswith('Chrome_WidgetWin'):
+                return True
+            for kind, metric in ((0, 49), (1, 11)):       # الصغيرة لشريط العنوان، والكبيرة لشريط المهام
+                h = icon(size(hwnd, metric))
+                if not h:
+                    continue
+                cur = send(hwnd, 0x7F, kind, 0)           # WM_GETICON
+                if cur is not None and (cur & 0xFFFFFFFF) != (h & 0xFFFFFFFF):
+                    send(hwnd, 0x80, kind, h)             # WM_SETICON
+        except Exception:
+            pass
+        return True
+
+    cb = PROC(each)
+    n = 0
+    while True:
+        u.EnumWindows(cb, 0)
+        n += 1
+        time.sleep(0.25 if n < 60 else 2)
+
+
+def _start_win_icons():
+    if sys.platform.startswith('win') and not getattr(_start_win_icons, 'on', False):
+        _start_win_icons.on = True
+
+        def run():
+            try:
+                _win_icons()
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+
 def _open_chrome_app(url):
     """يفتح النافذة بوضع التطبيق (--app) ويبقى حتى تُغلق النافذة."""
     chrome = _find_chromium()
@@ -8610,6 +8699,7 @@ def _open_chrome_app(url):
         proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         return False
+    _start_win_icons()
     try:
         _wait_for_ui(url, proc)
         return True

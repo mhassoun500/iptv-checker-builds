@@ -1,0 +1,41 @@
+import subprocess,sys,time,os,ctypes,tempfile
+from ctypes import wintypes as w
+from PIL import ImageGrab
+u=ctypes.WinDLL('user32'); u.SetProcessDPIAware(); os.makedirs('shots',exist_ok=True)
+PROC=ctypes.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM); u.SendMessageW.argtypes=[w.HWND,w.UINT,ctypes.c_size_t,ctypes.c_ssize_t]; u.SendMessageW.restype=ctypes.c_ssize_t
+class II(ctypes.Structure): _fields_=[('f',w.BOOL),('x',w.DWORD),('y',w.DWORD),('m',w.HBITMAP),('c',w.HBITMAP)]
+class BM(ctypes.Structure): _fields_=[('t',ctypes.c_long),('w',ctypes.c_long),('h',ctypes.c_long),('b',ctypes.c_long),('p',w.WORD),('bp',w.WORD),('bits',ctypes.c_void_p)]
+g=ctypes.WinDLL('gdi32'); g.GetObjectW.argtypes=[w.HANDLE,ctypes.c_int,ctypes.c_void_p]; u.GetIconInfo.argtypes=[w.HICON,ctypes.POINTER(II)]
+def isz(h):
+    if not h: return None
+    i=II()
+    if not u.GetIconInfo(w.HICON(h),ctypes.byref(i)): return 'noinfo'
+    b=BM(); g.GetObjectW(i.c or i.m,ctypes.sizeof(b),ctypes.byref(b)); return (b.w,b.h)
+def wins():
+    out=[]
+    def f(h,_):
+        b=ctypes.create_unicode_buffer(200); u.GetWindowTextW(h,b,200); c=ctypes.create_unicode_buffer(200); u.GetClassNameW(h,c,200)
+        if u.IsWindowVisible(h) and 'IPTV' in b.value: out.append((h,b.value,c.value))
+        return True
+    u.EnumWindows(PROC(f),0); return out
+br={'chrome':r'C:\Program Files\Google\Chrome\Application\chrome.exe','edge':r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'}
+def shot(n):
+    im=ImageGrab.grab(); im.save(f'shots/{n}.png'); print('screen',im.size,flush=True)
+def run(name,cmd):
+    p=subprocess.Popen(cmd,env=dict(os.environ,MOIPTV_DATA=tempfile.mkdtemp(),TEMP=tempfile.mkdtemp()))
+    for _ in range(40):
+        time.sleep(1)
+        if wins(): break
+    time.sleep(9)
+    for h,t,c in wins():
+        s,b=[u.SendMessageW(h,0x7F,k,0) for k in (0,1)]; print('ICON',name,repr(t),c,'small',isz(s),'big',isz(b),flush=True)
+        u.SetForegroundWindow(h)
+    time.sleep(1); shot(name)
+    for n in ('chrome.exe','msedge.exe','Mo IPTV Checker.exe'): subprocess.run(['taskkill','/F','/T','/IM',n],capture_output=True)
+    p.kill(); time.sleep(3)
+for b,path in br.items():
+    if not os.path.exists(path): print('ICON missing',b); continue
+    for v,f in (('old','old_checker'),('new','iptv_checker')):
+        code=f"import sys;sys.path.insert(0,'.');import {f} as m;m._find_chromium=lambda:{path!r};sys.argv=['x','--new-instance'];m.main()"
+        run(f'{b}-{v}',[sys.executable,'-c',code])
+run('exe-new',[os.path.abspath('dist/Mo IPTV Checker.exe'),'--new-instance'])
