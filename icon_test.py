@@ -15,7 +15,7 @@ def wins():
     out=[]
     def f(h,_):
         b=ctypes.create_unicode_buffer(200); u.GetWindowTextW(h,b,200); c=ctypes.create_unicode_buffer(200); u.GetClassNameW(h,c,200)
-        if u.IsWindowVisible(h) and 'IPTV' in b.value: out.append((h,b.value,c.value))
+        if u.IsWindowVisible(h) and ('IPTV' in b.value or 'MO Downloader' in b.value) and c.value.startswith('Chrome'): out.append((h,b.value,c.value))
         return True
     u.EnumWindows(PROC(f),0); return out
 br={'chrome':r'C:\Program Files\Google\Chrome\Application\chrome.exe','edge':r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'}
@@ -33,11 +33,21 @@ def run(name,cmd):
     time.sleep(1); shot(name)
     for n in ('chrome.exe','msedge.exe','Mo IPTV Checker.exe'): subprocess.run(['taskkill','/F','/T','/IM',n],capture_output=True)
     p.kill(); time.sleep(3)
-import textwrap
-for sc in ('1','1.25','1.5'):
-    for b,path in br.items():
-        for v,f in (('old','old_checker'),('new','iptv_checker')):
-            if v=='old' and (b=='edge' or sc=='1.5'): continue
-            code=f"import sys,subprocess as q;sys.path.insert(0,'.');import {f} as m;o=q.Popen;q.Popen=lambda a,**k:o(a+['--force-device-scale-factor={sc}'] if 'app=' in str(a) else a,**k);m._find_chromium=lambda:{path!r};sys.argv=['x','--new-instance'];m.main()"
-            run(f'{b}-{sc}-{v}',[sys.executable,'-c',code])
-run('exe-new',[os.path.abspath('dist/Mo IPTV Checker.exe'),'--new-instance'])
+
+import threading,http.server
+MODE=['']
+class F(http.server.BaseHTTPRequestHandler):
+    def log_message(s,*a): pass
+    def out(s,c,b): s.send_response(c); s.send_header('Content-Length',str(len(b))); s.end_headers(); s.wfile.write(b)
+    def do_GET(s): s.out(200,b'<title>MO Downloader</title><h1>MO Downloader</h1>')
+    def do_POST(s): s.rfile.read(int(s.headers.get('Content-Length') or 0)); s.out(*((200,b'{"ok":true}') if MODE[0]=='ok' else (403,b'{"error":"forbidden"}')))
+threading.Thread(target=http.server.ThreadingHTTPServer(('127.0.0.1',8765),F).serve_forever,daemon=True).start()
+for mode in ('403','ok'):
+    MODE[0]=mode
+    for v,f in (('v8.5','old_checker'),('v8.6','iptv_checker')):
+        run(f'{mode}-{v}',[sys.executable,'-c',f"import sys;sys.path.insert(0,'.');import {f} as m;sys.argv=['x'];m.main()"])
+MODE[0]='403'; run('exe-v8.6',[os.path.abspath('dist/Mo IPTV Checker.exe')])
+# فتح البرنامج مرتين: يجب ألا يعمل خادم ثان
+e=os.path.abspath('dist/Mo IPTV Checker.exe'); a=subprocess.Popen([e]); time.sleep(12); b=subprocess.Popen([e])
+try: b.wait(20); print('ICON second launch exited, windows',[x[1] for x in wins()])
+except Exception: print('ICON second launch STILL RUNNING')

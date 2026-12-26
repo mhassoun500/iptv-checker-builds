@@ -38,7 +38,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.5"
+VERSION = "8.6"
 UA = "VLC/3.0.20 LibVLC/3.0.20"
 DEFAULT_TIMEOUT = 15
 
@@ -7976,8 +7976,8 @@ class Handler(BaseHTTPRequestHandler):
                         getattr(w, fn)()
                     except Exception:
                         pass
-                return self._send(200, '{"ok":true,"shown":true}', 'application/json; charset=utf-8')
-            return self._send(200, '{"ok":true,"shown":false}', 'application/json; charset=utf-8')
+                return self._send(200, '{"ok":true,"app":"' + APP_ID + '","shown":true}', 'application/json; charset=utf-8')
+            return self._send(200, '{"ok":true,"app":"' + APP_ID + '","shown":false}', 'application/json; charset=utf-8')
         if path == '/api/ping':
             return self._send(200, '{"ok":true}', 'application/json; charset=utf-8')
         if path == '/api/lock':
@@ -8247,6 +8247,20 @@ def run_cli(path):
             print(f"{r['state']:<11} {r['host']:<38} {r['username']:<18} exp={exp:<17} days={days!s:<6} cons={cons}")
 
 
+APP_ID = 'mo-iptv-checker'
+PORTS = range(8865, 8900)                                # نطاق خاص بنا: 8765 تستخدمه برامج أخرى مثل MO Downloader
+
+
+class _Server(ThreadingHTTPServer):
+    """ويندوز يسمح لبرنامجين بحجز المنفذ نفسه مع SO_REUSEADDR فيرد أحدهما مكان الآخر — نحجزه لنا وحدنا."""
+    if sys.platform.startswith('win'):
+        allow_reuse_address = False
+
+        def server_bind(self):
+            self.socket.setsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_EXCLUSIVEADDRUSE', -5), 1)
+            super().server_bind()
+
+
 def main():
     try:
         sys.stdout.reconfigure(encoding='utf-8')
@@ -8280,9 +8294,9 @@ def main():
         return
     threading.Thread(target=_hist_saver, daemon=True).start()
     srv = None
-    for port in range(8765, 8800):
+    for port in PORTS:
         try:
-            srv = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+            srv = _Server(('127.0.0.1', port), Handler)
             break
         except OSError:
             continue
@@ -8573,7 +8587,7 @@ def _open_webview(url):
 
 
 def _focus_existing():
-    for port in range(8765, 8771):
+    for port in PORTS[:6]:
         url = f'http://127.0.0.1:{port}/'
         try:
             req = urllib.request.Request(url + 'api/focus', data=b'{}', method='POST',
@@ -8582,7 +8596,7 @@ def _focus_existing():
                 j = json.loads(r.read().decode('utf-8', 'replace') or '{}')
         except Exception:
             continue
-        if not isinstance(j, dict) or not j.get('ok'):
+        if not isinstance(j, dict) or not j.get('ok') or j.get('app') != APP_ID:   # برنامج آخر على المنفذ
             continue
         print(f'Mo IPTV Checker is already running: {url}')
         if not j.get('shown'):                            # النسخة العاملة تستخدم كروم/المتصفح — افتح نافذة جديدة لها
